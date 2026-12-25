@@ -522,13 +522,40 @@ pub(crate) fn verify_manifest_signature(
     );
     anyhow::ensure!(!sig_bytes.is_empty(), "manifest signature is empty");
     let keygen = find_ssh_keygen()?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".zeron-sig-")
-        .tempdir()
-        .context("creating temporary signature verification directory")?;
-    let signers = tmp.path().join("allowed_signers");
-    let sig_path = tmp.path().join("manifest.json.sig");
-    let msg_path = tmp.path().join("manifest.json");
+    struct SigTempDir(PathBuf);
+    impl Drop for SigTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static SIG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut chosen = None;
+        for _ in 0..32 {
+            let seq = SIG_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let candidate = base.join(format!(".zeron-sig-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    chosen = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).context("creating temporary signature verification directory");
+                }
+            }
+        }
+        chosen.context("allocating temporary signature verification directory")?
+    };
+    let tmp = SigTempDir(tmp_path);
+    let signers = tmp.0.join("allowed_signers");
+    let sig_path = tmp.0.join("manifest.json.sig");
+    let msg_path = tmp.0.join("manifest.json");
     std::fs::write(
         &signers,
         format!("zeron-update namespaces=\"zeron-update\" {pubkey}\n"),
