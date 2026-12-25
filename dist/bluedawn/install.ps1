@@ -7,7 +7,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $UpdatePubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdcJw0wwQMef++A5anyiVE/+6vl0JbZD7F6lbjeyQbS zeron-bluedawn-update'
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{AD5DEC34-E254-467B-8F24-8127EBAF4DA6}_is1'
@@ -47,13 +46,29 @@ function Test-Ed25519Signature([string]$FilePath, [string]$SigPath, [string]$Pub
 }
 
 function Download-RawFile([string]$Url, [string]$OutPath) {
-    $wc = [Net.WebClient]::new()
-    try {
-        $wc.Headers.Add('Cache-Control', 'no-cache')
-        $wc.Headers.Add('User-Agent', 'zeron-bluedawn-installer')
-        $wc.DownloadFile($Url, $OutPath)
-    } finally {
-        $wc.Dispose()
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            if ($curl) {
+                & $curl.Source -fsSL -H 'Cache-Control: no-cache' -A 'zeron-bluedawn-installer' $Url -o $OutPath
+                if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
+            } else {
+                $wc = [Net.WebClient]::new()
+                try {
+                    $wc.Headers.Add('Cache-Control', 'no-cache')
+                    $wc.Headers.Add('User-Agent', 'zeron-bluedawn-installer')
+                    $wc.DownloadFile($Url, $OutPath)
+                } finally {
+                    $wc.Dispose()
+                }
+            }
+            return
+        } catch {
+            if ($attempt -eq 5) {
+                throw "Failed downloading $Url after 5 attempts: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds ($attempt * 2)
+        }
     }
 }
 

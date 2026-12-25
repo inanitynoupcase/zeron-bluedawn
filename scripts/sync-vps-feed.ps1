@@ -12,7 +12,6 @@ if (-not $VpsHost) {
 }
 $env:GCM_INTERACTIVE = 'never'
 $env:GIT_TERMINAL_PROMPT = '0'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $PublicBaseUrl = $PublicBaseUrl.TrimEnd('/')
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -59,12 +58,29 @@ function Verify-Sig([string]$MsgPath, [string]$SigPath) {
 function Download-AssetByName([string]$AssetName, [string]$OutPath) {
     $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
     if (-not $asset) { return $false }
-    $wc = [Net.WebClient]::new()
-    try {
-        $wc.Headers.Add('User-Agent', 'zeron-bluedawn-vps-sync')
-        $wc.DownloadFile([string]$asset.browser_download_url, $OutPath)
-    } finally {
-        $wc.Dispose()
+    $url = [string]$asset.browser_download_url
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            if ($curl) {
+                & $curl.Source -fsSL -A 'zeron-bluedawn-vps-sync' $url -o $OutPath
+                if ($LASTEXITCODE -ne 0) { throw "curl.exe exit $LASTEXITCODE" }
+            } else {
+                $wc = [Net.WebClient]::new()
+                try {
+                    $wc.Headers.Add('User-Agent', 'zeron-bluedawn-vps-sync')
+                    $wc.DownloadFile($url, $OutPath)
+                } finally {
+                    $wc.Dispose()
+                }
+            }
+            return $true
+        } catch {
+            if ($attempt -eq 5) {
+                throw "Failed downloading $AssetName after 5 attempts: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds ($attempt * 2)
+        }
     }
     return $true
 }
@@ -132,8 +148,10 @@ try {
     [IO.File]::WriteAllText((Join-Path $tmp 'routes.json'), ($routes | ConvertTo-Json -Depth 4), $utf8NoBom)
     [IO.File]::WriteAllText((Join-Path $tmp 'release-info.json'), ($infoObj | ConvertTo-Json -Depth 5), $utf8NoBom)
 
-    # Ensure remote directories exist.
-    & ssh -o BatchMode=yes -o ConnectTimeout=10 $VpsHost "powershell -NoProfile -Command `"New-Item -ItemType Directory -Force -Path 'C:\zeron-releases\site','C:\zeron-releases\data\win','C:\zeron-releases\data\mac' | Out-Null`""
+    # Ensure remote directories exist via -EncodedCommand to avoid cmd.exe pipe parsing issues.
+    $mkdirCmd = "New-Item -ItemType Directory -Force -Path 'C:\zeron-releases\site','C:\zeron-releases\data\win','C:\zeron-releases\data\mac' | Out-Null"
+    $mkdirEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($mkdirCmd))
+    & ssh -o BatchMode=yes -o ConnectTimeout=10 $VpsHost "powershell -NoProfile -EncodedCommand $mkdirEnc"
     if ($LASTEXITCODE -ne 0) { throw "Remote mkdir failed on $VpsHost" }
 
     & scp -o BatchMode=yes (Join-Path $siteDir 'index.html') (Join-Path $siteDir 'install.ps1') (Join-Path $siteDir 'install.sh') "${VpsHost}:C:/zeron-releases/site/"
