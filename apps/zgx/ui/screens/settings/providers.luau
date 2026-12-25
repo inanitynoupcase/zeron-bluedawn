@@ -344,6 +344,9 @@ local function card(row: State<agents.Agent>): Node
 		signed_in = function(): boolean?
 			return (row:get() :: any).signed_in
 		end,
+		sign_in_checking = function(): boolean
+			return (row:get() :: any).sign_in_checking == true
+		end,
 		signed_in_as = function(): string?
 			return (row:get() :: any).signed_in_as
 		end,

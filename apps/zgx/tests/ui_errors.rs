@@ -276,3 +276,184 @@ fn session_tabs_mark_install_row_dropdown_and_composer_ask() {
         "ModelPicker controls should resolve using the first canonical duplicate model:\n{tree}"
     );
 }
+
+#[test]
+fn file_viewer_ready_missing_peer_search_and_ambiguous() {
+    let mut app = mount_fixture();
+    let tree = app.tree();
+    assert!(
+        tree.contains("resource_previews.md") && tree.contains("PEER-HOST"),
+        "FileViewer ready mode should render filename and foreign badge:\n{tree}"
+    );
+    assert!(
+        tree.contains("preview-ready-body"),
+        "FileViewer ready mode should render document body:\n{tree}"
+    );
+
+    app.host
+        .set_state("ui_errors_fv_mode", Value::from("missing"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "FileViewer missing mode errored");
+    let tree = app.tree();
+    assert!(
+        tree.contains("resource_previews.md not found in this workspace"),
+        "FileViewer missing title missing:\n{tree}"
+    );
+    assert!(
+        tree.contains("Search on PEER-HOST"),
+        "FileViewer peer search button missing:\n{tree}"
+    );
+
+    app.click(r#"role:button "Search on PEER-HOST""#);
+    app.frames(20);
+    assert_eq!(app.error(), None, "FileViewer peer search errored");
+    let tree = app.tree();
+    assert!(
+        tree.contains("PEER-HOST · SharedRepo / resource_previews.md"),
+        "FileViewer peer search result button missing:\n{tree}"
+    );
+    app.click(r#"role:button "PEER-HOST · SharedRepo / resource_previews.md""#);
+    app.frames(15);
+    assert_eq!(app.error(), None, "picking foreign file errored");
+    let picked_foreign = app
+        .host
+        .states()
+        .into_iter()
+        .find(|(k, _)| k == "ui_errors_fv_picked_foreign")
+        .map(|(_, v)| v);
+    assert_eq!(
+        picked_foreign,
+        Some(Value::from("PEER-HOST:peer-root:shared-repo:resource_previews.md"))
+    );
+
+    app.host
+        .set_state("ui_errors_fv_mode", Value::from("ambiguous"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "FileViewer ambiguous mode errored");
+    app.click(r#"role:button "docs/resource_previews.md""#);
+    app.frames(15);
+    assert_eq!(app.error(), None, "picking local candidate errored");
+    let picked_local = app
+        .host
+        .states()
+        .into_iter()
+        .find(|(k, _)| k == "ui_errors_fv_picked_local")
+        .map(|(_, v)| v);
+    assert_eq!(picked_local, Some(Value::from("docs/resource_previews.md")));
+
+    app.host
+        .set_state("ui_errors_fv_mode", Value::from("ready"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "FileViewer ready return errored");
+    app.click(r#"role:button "Save Copy As…""#);
+    app.frames(15);
+    assert_eq!(app.error(), None, "FileViewer ready download errored");
+    let dl_ready = app
+        .host
+        .states()
+        .into_iter()
+        .find(|(k, _)| k == "ui_errors_fv_downloaded")
+        .map(|(_, v)| v);
+    assert_eq!(dl_ready, Some(Value::from("resource_previews.md")));
+
+    app.host
+        .set_state("ui_errors_fv_mode", Value::from("binary"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "FileViewer binary mode errored");
+    app.click(r#"role:button "Save Copy As…" [2]"#);
+    app.frames(15);
+    assert_eq!(app.error(), None, "FileViewer binary download errored");
+    let dl_bin = app
+        .host
+        .states()
+        .into_iter()
+        .find(|(k, _)| k == "ui_errors_fv_downloaded")
+        .map(|(_, v)| v);
+    assert_eq!(dl_bin, Some(Value::from("archive.tar.gz")));
+
+    app.host
+        .set_state("ui_errors_fv_mode", Value::from("large"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "FileViewer large mode errored");
+    app.click(r#"role:button "Save Copy As…" [2]"#);
+    app.frames(15);
+    assert_eq!(app.error(), None, "FileViewer large download errored");
+    let dl_large = app
+        .host
+        .states()
+        .into_iter()
+        .find(|(k, _)| k == "ui_errors_fv_downloaded")
+        .map(|(_, v)| v);
+    assert_eq!(dl_large, Some(Value::from("huge.log")));
+}
+
+#[test]
+fn rewind_banner_notice_modal_and_picker_mount_cleanly() {
+    let mut app = mount_fixture();
+    app.host
+        .set_state(
+            "chat_rewind_undo",
+            Value::from_json(r#"{"chat":"c1","op_id":"op1","removed_count":3}"#).unwrap(),
+        )
+        .unwrap();
+    app.host
+        .set_state(
+            "chat_rewind_pending_edit",
+            Value::from_json(r#"{"chat":"c1","entry":"u1","head":"a2","epoch":1,"token":"tok","revert_paths":["a.rs"],"removed_count":2}"#).unwrap(),
+        )
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "rewind undo banner / edit notice errored");
+    let tree = app.tree();
+    assert!(
+        tree.contains("Rewound · 3 messages removed"),
+        "rewind undo banner missing:\n{tree}"
+    );
+    assert!(
+        tree.contains("Editing earlier prompt · reverting 1 file on send"),
+        "rewind edit notice missing:\n{tree}"
+    );
+
+    app.host
+        .set_state(
+            "chat_rewind_modal_preview",
+            Value::from_json(r#"{"chatId":"c1","targetEntryId":"u1","expectedHeadEntryId":"a2","rewindEpoch":1,"previewToken":"tok","removedCount":2,"promptText":"hi","coverage":"full","overlapWarning":false,"files":[{"path":"a.rs","action":"restore","status":"clean","defaultSelected":true}]}"#).unwrap(),
+        )
+        .unwrap();
+    app.host
+        .set_state(
+            "chat_rewind_selected_paths",
+            Value::from_json(r#"{"a.rs":true}"#).unwrap(),
+        )
+        .unwrap();
+    app.host
+        .set_state("chat_rewind_modal_loading", Value::Bool(false))
+        .unwrap();
+    app.host
+        .set_state("chat_rewind_modal_open", Value::Bool(true))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "rewind modal errored");
+    let tree = app.tree();
+    assert!(
+        tree.contains("a.rs") && tree.contains("Rewind & revert (1)"),
+        "rewind modal file row or confirm button missing:\n{tree}"
+    );
+
+    app.host
+        .set_state("chat_rewind_modal_open", Value::Bool(false))
+        .unwrap();
+    app.host
+        .set_state("chat_rewind_picker_chat", Value::from("c1"))
+        .unwrap();
+    app.host
+        .set_state("chat_rewind_picker_open", Value::Bool(true))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "rewind picker modal errored");
+}

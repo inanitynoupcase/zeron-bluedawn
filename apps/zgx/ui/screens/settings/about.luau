@@ -10,8 +10,8 @@ local M = {}
 M.ID = "about"
 M.TITLE = "About & updates"
 
-M.RELEASES = "https://github.com/zeronsh/comet/releases"
-M.WEBSITE = "https://zeron.sh"
+M.RELEASES = "https://github.com/inanitynoupcase/zeron-bluedawn/releases"
+M.WEBSITE = "https://zeron.bluedawn.cloud"
 
 search.index(M.ID, ui.t("settings.about.title"), ui.t("settings.about.terms"), {
 	{ key = "version", title = ui.t("settings.about.version.label"), terms = ui.t("settings.about.version.terms") },
@@ -120,7 +120,7 @@ function M.update()
 		M.doing:set("updated")
 	end, function(err: any)
 		local word = err.message
-		M.doing:set(if word == "held" then "" elseif word == "unmanaged" or word == "current" or word == "offline" then word else "failed")
+		M.doing:set(if word == "held" then "" elseif word == "unmanaged" or word == "current" or word == "offline" or word == "busy" then word else "failed")
 	end)
 end
 
@@ -147,6 +147,8 @@ function M.describe(a: About, doing: string): Update
 			return { title = s("checking"), line = s("checking_line") }
 		elseif a.flow == "downloading" then
 			return { title = s("downloading", { version = a.flow_version or "" }), line = s("downloading_line") }
+		elseif doing == "busy" and a.flow == "ready" then
+			return { title = s("busy"), line = s("busy_line"), action = s("restart"), accent = true }
 		elseif a.flow == "ready" then
 			return { title = s("ready", { version = a.flow_version or "" }), line = s("ready_line"), action = s("restart"), accent = true }
 		elseif a.flow == "failed" then
@@ -369,7 +371,7 @@ function M.view(): Node
 				}),
 				row("website", {
 					label = ui.t("settings.about.website.label"),
-					description = "zeron.sh",
+					description = "zeron.bluedawn.cloud",
 					on_click = function()
 						host.invoke("open_url", M.WEBSITE)
 					end,

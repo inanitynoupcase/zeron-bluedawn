@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$ReleasesUrl,
     [string]$ZgxVersion,
-    [string]$ZgxEngine
+    [string]$ZgxEngine,
+    [switch]$SkipInstaller
 )
 $ErrorActionPreference = 'Stop'
 if (-not $ReleasesUrl.StartsWith('https://')) { throw 'Release feed must use HTTPS' }
@@ -56,7 +57,7 @@ function Get-ZeronVersion([string]$Path) {
             $process.Kill()
             throw 'Executable version probe timed out'
         }
-        $versionMatch = [regex]::Match($stdout.Result.Trim(), '\Azeron (\d+\.\d+\.\d+(?:-beta\.\d+)?)\z')
+        $versionMatch = [regex]::Match($stdout.Result.Trim(), '\Azeron (\d+\.\d+\.\d+(?:\.\d+)?(?:-beta\.\d+)?)\z')
         if ($process.ExitCode -ne 0 -or -not $versionMatch.Success) {
             throw "Cannot read executable version: $($stderr.Result)"
         }
@@ -325,15 +326,19 @@ try {
     if (-not $beta) {
         Copy-Item -LiteralPath $built -Destination "$stage.exe"
     }
-    $iscc = Find-InnoSetupCompiler
-    $zgxDefines = if ($ZgxVersion) { @('/DZgx=1', "/DFileVersion=$(($version -split '-')[0])") } else { @() }
-    & $iscc /Qp "/DAppVersion=$version" "/DArch=$arch" @zgxDefines `
-        "/DPackageDir=$([IO.Path]::GetFullPath($stage))" `
-        "/DOutputDir=$([IO.Path]::GetFullPath($out))" `
-        ([IO.Path]::GetFullPath((Join-Path $root 'dist/windows/zeron.iss')))
-    if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
-    $setup = Join-Path $out "zeron-$version-windows-$arch-setup.exe"
-    if (-not (Test-Path -LiteralPath $setup)) { throw "Installer not produced: $setup" }
+    if (-not $SkipInstaller) {
+        $iscc = Find-InnoSetupCompiler
+        $zgxDefines = if ($ZgxVersion) { @('/DZgx=1', "/DFileVersion=$(($version -split '-')[0])") } else { @() }
+        & $iscc /Qp "/DAppVersion=$version" "/DArch=$arch" @zgxDefines `
+            "/DPackageDir=$([IO.Path]::GetFullPath($stage))" `
+            "/DOutputDir=$([IO.Path]::GetFullPath($out))" `
+            ([IO.Path]::GetFullPath((Join-Path $root 'dist/windows/zeron.iss')))
+        if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+        $setup = Join-Path $out "zeron-$version-windows-$arch-setup.exe"
+        if (-not (Test-Path -LiteralPath $setup)) { throw "Installer not produced: $setup" }
+    } else {
+        $setup = '(skipped)'
+    }
     if (-not $beta) {
         $file = Split-Path "$stage.exe" -Leaf
         $hash = (Get-FileHash -LiteralPath "$stage.exe" -Algorithm SHA256).Hash.ToLowerInvariant()

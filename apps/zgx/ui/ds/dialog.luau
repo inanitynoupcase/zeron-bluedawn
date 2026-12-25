@@ -250,11 +250,18 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					Button {
 						props.aside.label,
 						tone = "ghost",
+						busy = props.aside.busy,
+						disabled = props.aside.disabled,
 						on_click = function()
-							close()
-							local run = (props.aside :: Action).on_click
-							if run then
-								run()
+							local aside = props.aside :: Action
+							if (aside.disabled and aside.disabled()) or (aside.busy and aside.busy()) then
+								return
+							end
+							if not aside.keep_open then
+								close()
+							end
+							if aside.on_click then
+								aside.on_click()
 							end
 						end,
 					},

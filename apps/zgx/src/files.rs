@@ -102,9 +102,37 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         async move { f.image(arg).await }
     });
     let f = files.clone();
+    let dialogs = cx.dialogs.clone();
+    host.async_action("files.download", move |arg| {
+        let f = f.clone();
+        let dialogs = dialogs.clone();
+        let allowed = crate::plugins::preview::refuse("files.download");
+        async move {
+            allowed?;
+            f.download(dialogs, arg).await
+        }
+    });
+    let f = files.clone();
     host.async_action("files.artwork", move |arg| {
         let f = f.clone();
         async move { f.artwork(arg).await }
+    });
+    host.async_action("files.html_preview", move |arg| async move {
+        let id = text(arg.field("id"));
+        let path = text(arg.field("path"));
+        let root = opt_text(arg.field("root"));
+        let html = match arg.field("html") {
+            Some(Value::Str(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        let handle = crate::html_preview::register(&id, &path, root.as_deref(), html)?;
+        Ok(Value::record([
+            ("url", Value::from(handle.url.as_str())),
+            ("token", Value::from(handle.token.as_str())),
+        ]))
+    });
+    host.action("files.html_preview_close", move |arg| {
+        crate::html_preview::close(&text(Some(&arg)));
     });
     let f = files.clone();
     host.async_action("files.write", move |arg| {
@@ -125,6 +153,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("files.search", move |arg| {
         let f = f.clone();
         async move { f.search(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.find_peer", move |arg| {
+        let f = f.clone();
+        async move { f.find_peer(arg).await }
     });
     let f = files.clone();
     host.async_action("files.search_content", move |arg| {
@@ -258,7 +291,90 @@ fn local_artwork(root: &Path) -> Option<PathBuf> {
 
 const IMAGE_MAX: usize = 8 * 1024 * 1024;
 const IMAGE_CHUNK: usize = 384 * 1024;
+const ENGINE_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const FILE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const IMAGE_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+const DOWNLOAD_MAX_BYTES: u64 = 100 * 1024 * 1024;
+const DOWNLOAD_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 const PICTURE_MAX: usize = 24 * 1024 * 1024;
+const PICTURE_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+
+fn local_downloads_dir() -> Option<PathBuf> {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
+    } else {
+        std::env::var_os("HOME").filter(|v| !v.is_empty())
+    }
+    .map(PathBuf::from)?;
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        Some(downloads)
+    } else if home.is_dir() {
+        Some(home)
+    } else {
+        None
+    }
+}
+
+fn sanitize_download_name(path: &str, name: Option<&str>) -> String {
+    let raw = name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| path.rsplit(['/', '\\']).find(|s| !s.is_empty()))
+        .unwrap_or("download");
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\0' | '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+struct PartGuard(Option<PathBuf>);
+
+impl PartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn commit_part_file(part: &Path, dest: &Path) -> Result<(), String> {
+    match std::fs::rename(part, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if dest.exists() {
+                    let _ = std::fs::remove_file(dest);
+                    return std::fs::rename(part, dest)
+                        .map_err(|e| format!("Couldn't save file: {e}"));
+                }
+            }
+            Err(format!("Couldn't save file: {first_err}"))
+        }
+    }
+}
+
+fn temp_part_path(dest: &Path) -> PathBuf {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    parent.join(format!(".{file_name}.{}.{}.zeron-part", std::process::id(), operation_token()))
+}
 
 fn image_dir() -> Result<std::path::PathBuf, String> {
     engine::data_dir()
@@ -302,6 +418,18 @@ impl PictureRead {
     }
 }
 
+const IMAGE_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const IMMUTABLE_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+fn picture_cache_max_age(file_name: &str) -> std::time::Duration {
+    let bytes = file_name.as_bytes();
+    if bytes.len() > 17 && bytes[0] == b'a' && bytes[1..17].iter().all(|b| b.is_ascii_hexdigit()) {
+        IMMUTABLE_CACHE_MAX_AGE
+    } else {
+        IMAGE_CACHE_MAX_AGE
+    }
+}
+
 fn keep_image(hash: &str, mime: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
     thread_local! {
         static PRUNED: Cell<bool> = const { Cell::new(false) };
@@ -310,10 +438,10 @@ fn keep_image(hash: &str, mime: &str, bytes: &[u8]) -> Result<std::path::PathBuf
     if !PRUNED.with(|p| p.replace(true))
         && let Ok(entries) = std::fs::read_dir(&dir)
     {
-        let day = std::time::Duration::from_secs(24 * 60 * 60);
         for entry in entries.flatten() {
+            let max_age = picture_cache_max_age(&entry.file_name().to_string_lossy());
             let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-            if old.is_some_and(|age| age > day) {
+            if old.is_some_and(|age| age > max_age) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -342,6 +470,48 @@ fn keep_image(hash: &str, mime: &str, bytes: &[u8]) -> Result<std::path::PathBuf
         .and_then(|_| std::fs::rename(&part, &file))
         .map_err(|e| format!("The image couldn't be kept: {e}"))?;
     Ok(file)
+}
+
+fn is_immutable_upload_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 || !parts[parts.len() - 2].eq_ignore_ascii_case("uploads") {
+        return false;
+    }
+    let name = parts[parts.len() - 1];
+    let rest = name.strip_prefix("img_").unwrap_or(name);
+    let Some((prefix, _)) = rest.split_once('-') else {
+        return false;
+    };
+    prefix.len() >= 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn attachment_cache_key(device: &str, path: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in [device.as_bytes(), b"\0".as_slice(), path.as_bytes()] {
+        for &b in chunk {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("a{h:016x}")
+}
+
+fn cached_attachment_in(dir: &Path, device: &str, path: &str) -> Option<(std::path::PathBuf, u64)> {
+    let key = attachment_cache_key(device, path);
+    for ext in ["png", "jpg", "webp", "gif"] {
+        let file = dir.join(format!("{key}.{ext}"));
+        if let Ok(meta) = std::fs::metadata(&file)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Some((file, meta.len()));
+        }
+    }
+    None
+}
+
+fn cached_attachment(device: &str, path: &str) -> Option<(std::path::PathBuf, u64)> {
+    cached_attachment_in(&image_dir().ok()?, device, path)
 }
 
 fn content_matches(found: &Json) -> Value {
@@ -491,7 +661,10 @@ impl Files {
         if let Some(id) = self.device.borrow().clone() {
             return Some(id);
         }
-        let info = engine::get().call("EngineInfo", json!({})).await.ok()?;
+        let info = engine::get()
+            .call_with_timeout("EngineInfo", json!({}), ENGINE_INFO_TIMEOUT)
+            .await
+            .ok()?;
         let id = info["deviceId"].as_str()?.to_string();
         *self.device.borrow_mut() = Some(id.clone());
         Some(id)
@@ -524,6 +697,18 @@ impl Files {
 
     async fn call(&self, method: &str, params: Map<String, Json>) -> Result<Json, String> {
         engine::get().call(method, Json::Object(params)).await.map_err(said)
+    }
+
+    async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Map<String, Json>,
+        timeout: std::time::Duration,
+    ) -> Result<Json, String> {
+        engine::get()
+            .call_with_timeout(method, Json::Object(params), timeout)
+            .await
+            .map_err(said)
     }
 
     async fn list(&self, arg: Value) -> Result<Value, String> {
@@ -573,7 +758,9 @@ impl Files {
     async fn read(&self, arg: Value) -> Result<Value, String> {
         let mut params = self.params(arg.field("target")).await?;
         params.insert("path".into(), Json::String(text(arg.field("path"))));
-        let file = self.call("ReadWorkspaceFile", params).await?;
+        let file = self
+            .call_with_timeout("ReadWorkspaceFile", params, FILE_READ_TIMEOUT)
+            .await?;
         let here = match arg.field("target") {
             Some(target) => self.is_local(target).await,
             None => false,
@@ -607,7 +794,9 @@ impl Files {
         let mut bytes = Vec::new();
         let (mut mime, mut size, mut hash) = (None::<String>, None::<u64>, None::<String>);
         for _ in 0..=IMAGE_MAX / IMAGE_CHUNK {
-            let chunk = self.call("ReadWorkspaceImage", params.clone()).await?;
+            let chunk = self
+                .call_with_timeout("ReadWorkspaceImage", params.clone(), IMAGE_CHUNK_TIMEOUT)
+                .await?;
             let this_hash = chunk["contentHash"].as_str().unwrap_or("").to_owned();
             let this_mime = chunk["mimeType"].as_str().unwrap_or("").to_owned();
             let this_size = chunk["size"].as_u64().unwrap_or(0);
@@ -643,6 +832,136 @@ impl Files {
             params.insert("expectedContentHash".into(), Json::String(hash.clone().unwrap_or_default()));
         }
         Err("The image is too large to show.".into())
+    }
+
+    async fn download(&self, dialogs: zgx_desktop::FileDialogs, arg: Value) -> Result<Value, String> {
+        use base64::Engine as _;
+        use std::io::Write;
+
+        let mut params = self.params(arg.field("target")).await?;
+        let path = text(arg.field("path"));
+        if path.is_empty() {
+            return Err("No file path to download.".into());
+        }
+        let suggested = sanitize_download_name(&path, opt_text(arg.field("name")).as_deref());
+        let fallback_text = match arg.field("fallback_text") {
+            Some(Value::Str(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        let fallback_image = opt_text(arg.field("fallback_image"));
+
+        let mut opts = zgx_desktop::FileDialogOptions::new("Save Copy As").file_name(suggested);
+        if let Some(dir) = local_downloads_dir() {
+            opts = opts.directory(dir);
+        }
+        let Some(dest) = dialogs.save_file(opts).await.map_err(|e| e.to_string())? else {
+            return Ok(Value::record([("cancelled", Value::Bool(true))]));
+        };
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create folder: {e}"))?;
+        }
+        let part = temp_part_path(&dest);
+        let mut guard = PartGuard::new(part.clone());
+        let mut out_file =
+            std::fs::File::create(&part).map_err(|e| format!("Couldn't create file: {e}"))?;
+
+        params.insert("path".into(), Json::String(path));
+        params.insert("offset".into(), json!(0u64));
+        params.insert("expectedRevision".into(), Json::Null);
+
+        let mut offset = 0u64;
+        let mut written = 0u64;
+        let mut expected_revision: Option<String> = None;
+        let mut expected_size: Option<u64> = None;
+
+        loop {
+            let chunk = match engine::get()
+                .call_with_timeout("ReadWorkspaceBytes", Json::Object(params.clone()), DOWNLOAD_CHUNK_TIMEOUT)
+                .await
+            {
+                Ok(c) => c,
+                Err(raw_err)
+                    if offset == 0 && raw_err.to_ascii_lowercase().contains("unknown method") =>
+                {
+                    if let Some(img_path) = fallback_image.as_deref()
+                        && Path::new(img_path).is_file()
+                    {
+                        let bytes = std::fs::read(img_path)
+                            .map_err(|e| format!("Couldn't read cached image: {e}"))?;
+                        out_file
+                            .write_all(&bytes)
+                            .map_err(|e| format!("Couldn't write file: {e}"))?;
+                        written = bytes.len() as u64;
+                        break;
+                    }
+                    if let Some(text_str) = fallback_text.as_deref() {
+                        let bytes = text_str.as_bytes();
+                        out_file
+                            .write_all(bytes)
+                            .map_err(|e| format!("Couldn't write file: {e}"))?;
+                        written = bytes.len() as u64;
+                        break;
+                    }
+                    return Err(
+                        "The remote device needs to update before binary files can be downloaded."
+                            .into(),
+                    );
+                }
+                Err(raw_err) => return Err(said(raw_err)),
+            };
+
+            let revision = chunk["revision"].as_str().unwrap_or("").to_owned();
+            let size = chunk["size"].as_u64().unwrap_or(0);
+            let next_offset = chunk["nextOffset"].as_u64().unwrap_or(0);
+            let done = chunk["done"].as_bool().unwrap_or(false);
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(chunk["data"].as_str().unwrap_or(""))
+                .map_err(|_| "The downloaded chunk came back garbled.".to_string())?;
+
+            if revision.is_empty()
+                || size > DOWNLOAD_MAX_BYTES
+                || expected_revision.as_ref().is_some_and(|r| *r != revision)
+                || expected_size.is_some_and(|s| s != size)
+                || written.saturating_add(data.len() as u64) > size
+            {
+                return Err("The file changed while it was being downloaded.".into());
+            }
+
+            if !data.is_empty() {
+                out_file
+                    .write_all(&data)
+                    .map_err(|e| format!("Couldn't write file: {e}"))?;
+                written = written.saturating_add(data.len() as u64);
+            }
+            expected_revision = Some(revision.clone());
+            expected_size = Some(size);
+
+            if done {
+                if written != size {
+                    return Err("The download ended before all bytes arrived.".into());
+                }
+                break;
+            }
+            if next_offset <= offset || data.is_empty() {
+                return Err("The file changed while it was being downloaded.".into());
+            }
+            offset = next_offset;
+            params.insert("offset".into(), json!(offset));
+            params.insert("expectedRevision".into(), Json::String(revision));
+        }
+
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Couldn't flush file: {e}"))?;
+        drop(out_file);
+        commit_part_file(&part, &dest)?;
+        guard.disarm();
+
+        Ok(Value::record([
+            ("cancelled", Value::Bool(false)),
+            ("saved_to", Value::from(dest.to_string_lossy().as_ref())),
+            ("size", num(Some(written))),
+        ]))
     }
 
     async fn artwork(&self, arg: Value) -> Result<Value, String> {
@@ -702,18 +1021,37 @@ impl Files {
         if !host_absolute(&path) {
             return Err("That picture isn't a path on the chat's device.".into());
         }
+        let target_device = params.get("targetDeviceId").and_then(Json::as_str).unwrap_or("").to_owned();
+        let stable_key = (method == "ReadAttachmentChunk" && is_immutable_upload_path(&path))
+            .then(|| attachment_cache_key(&target_device, &path));
+        if stable_key.is_some()
+            && let Some((file, size)) = cached_attachment(&target_device, &path)
+        {
+            return Ok(Value::record([
+                ("src", Value::from(file.to_string_lossy().as_ref())),
+                ("size", num(Some(size))),
+            ]));
+        }
         params.insert("path".into(), Json::String(path));
         let mut read = PictureRead::default();
         loop {
             params.insert("offset".into(), json!(read.offset));
-            let chunk = self.call(method, params.clone()).await?;
+            let chunk = engine::get()
+                .call_with_timeout(method, Json::Object(params.clone()), PICTURE_CHUNK_TIMEOUT)
+                .await
+                .map_err(said)?;
             if read.take(&chunk)? {
                 break;
             }
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        read.bytes.hash(&mut hasher);
-        let hash = format!("r{:016x}{:x}", hasher.finish(), read.bytes.len());
+        let hash = match stable_key {
+            Some(key) => key,
+            None => {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                read.bytes.hash(&mut hasher);
+                format!("r{:016x}{:x}", hasher.finish(), read.bytes.len())
+            }
+        };
         let file = keep_image(&hash, &read.mime, &read.bytes)?;
         Ok(Value::record([
             ("src", Value::from(file.to_string_lossy().as_ref())),
@@ -756,6 +1094,39 @@ impl Files {
             })
             .collect();
         Ok(list(items))
+    }
+
+    async fn find_peer(&self, arg: Value) -> Result<Value, String> {
+        let device = opt_text(arg.field("device")).ok_or("no device")?;
+        let mut params = Map::new();
+        params.insert("name".into(), Json::String(text(arg.field("name"))));
+        if let Some(limit) = arg.field("limit").and_then(Value::as_f64) {
+            params.insert("limit".into(), json!(limit.max(1.).min(200.) as u32));
+        }
+        if let Some(target_device) = route_to(Some(device)).await {
+            params.insert("targetDeviceId".into(), Json::String(target_device));
+        }
+        let found = self.call("FindPeerFile", params).await?;
+        let matches = found["matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                Value::record([
+                    ("root_id", json_text(m, "rootId")),
+                    ("root_label", json_text(m, "rootLabel")),
+                    ("root_path", json_text(m, "rootPath")),
+                    ("path", json_text(m, "relPath")),
+                    ("size", num(m["size"].as_u64())),
+                    ("mtime_ms", num(m["mtimeMs"].as_u64())),
+                ])
+            })
+            .collect();
+        Ok(Value::record([
+            ("configured", Value::Bool(found["configured"].as_bool().unwrap_or(false))),
+            ("complete", Value::Bool(found["complete"].as_bool().unwrap_or(true))),
+            ("matches", list(matches)),
+        ]))
     }
 
     async fn write(&self, arg: Value) -> Result<Value, String> {
@@ -858,8 +1229,17 @@ impl Files {
         if !self.is_local(target).await {
             return Err("That file is on another device".into());
         }
-        let root = opt_text(target.field("root")).ok_or("This session's folder isn't known")?;
-        let path = inside(Path::new(&root), &text(arg.field("path")))?;
+        let raw = text(arg.field("path"));
+        let path = if host_absolute(&raw) {
+            let p = PathBuf::from(&raw);
+            if !p.exists() {
+                return Err("File not found.".into());
+            }
+            p
+        } else {
+            let root = opt_text(target.field("root")).ok_or("This session's folder isn't known")?;
+            inside(Path::new(&root), &raw)?
+        };
         let opened = if reveal { reveal_in_finder(&path) } else { open::that_detached(&path) };
         opened.map_err(|error| error.to_string())?;
         Ok(Value::Nil)
@@ -1097,6 +1477,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn immutable_upload_path_matches_zeron_uploads_only() {
+        use super::is_immutable_upload_path;
+        for path in [
+            r"C:\Users\Admin\AppData\Local\Zeron\orgs\o1\u1\uploads\b5426493-Clipboard_12.41.38_PM.png",
+            r"C:\Users\Admin\AppData\Local\Zeron\orgs\o1\u1\uploads\img_49a17e78-1932-41fc-b592-7fcfdcf45639-image.png",
+            "/Users/me/Library/Application Support/Zeron/orgs/o1/u1/uploads/9e97a72f-shot.png",
+        ] {
+            assert!(is_immutable_upload_path(path), "{path}");
+        }
+        for path in [
+            r"C:\repo\uploads\logo.png",
+            r"C:\repo\uploads\deadbeef.png",
+            r"C:\repo\images\b5426493-Clipboard.png",
+            r"C:\repo\uploads\abc123-short.png",
+            "",
+        ] {
+            assert!(!is_immutable_upload_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn attachment_cache_key_is_stable_and_hits_disk_cache() {
+        use super::{attachment_cache_key, cached_attachment_in};
+        let path_a = r"C:\Users\Admin\AppData\Local\Zeron\orgs\o1\u1\uploads\b5426493-shot.png";
+        let key = attachment_cache_key("dev-a", path_a);
+        assert_eq!(key, attachment_cache_key("dev-a", path_a));
+        assert_ne!(key, attachment_cache_key("dev-b", path_a));
+        assert_eq!(key.len(), 17);
+        assert!(key.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+        let dir = std::env::temp_dir().join(format!("zgx-attach-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(cached_attachment_in(&dir, "dev-a", path_a), None);
+
+        let file = dir.join(format!("{key}.png"));
+        std::fs::write(&file, b"png-bytes").unwrap();
+        assert_eq!(cached_attachment_in(&dir, "dev-a", path_a), Some((file, 9)));
+        assert_eq!(cached_attachment_in(&dir, "dev-b", path_a), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn chunk(mime: &str, data: &[u8], next: u64, done: bool) -> serde_json::Value {
         use base64::Engine as _;
         serde_json::json!({
@@ -1281,6 +1704,14 @@ mod tests {
         assert!(make(&dir, ".git/x", false).is_err());
         assert!(make(&dir, "missing/x.rs", false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn immutable_attachment_cache_lives_seven_days() {
+        use super::{IMAGE_CACHE_MAX_AGE, IMMUTABLE_CACHE_MAX_AGE, picture_cache_max_age};
+        assert_eq!(picture_cache_max_age("a0123456789abcdef.png"), IMMUTABLE_CACHE_MAX_AGE);
+        assert_eq!(picture_cache_max_age("r0123456789abcdef12.png"), IMAGE_CACHE_MAX_AGE);
+        assert_eq!(picture_cache_max_age("a1234.png"), IMAGE_CACHE_MAX_AGE);
     }
 
     #[test]

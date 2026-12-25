@@ -136,6 +136,10 @@ fn the_shortcuts_reach_their_commands_from_any_focus() {
     let mut w = mount();
     w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
     w.app.frames(20);
+    w.app.click("#shell-sidebar >> role:button \"Write the docs\"");
+    w.app.frames(20);
+    w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
+    w.app.frames(20);
     w.app.click("#titlebar >> role:button \"Panel\"");
     w.app.frames(40);
     w.app.click("#panel-open-files");
@@ -393,20 +397,33 @@ fn command_digits_jump_to_the_sidebars_sessions_in_order() {
 #[test]
 fn the_next_previous_and_archive_shortcuts() {
     let mut w = mount();
-    let order = ["a1", "a2", "a3", "b1", "b2"];
     assert_eq!(w.press("ctrl+tab").as_deref(), Some("shell.next_session"));
-    assert_eq!(w.route(), "/session/a1", "from a new chat, ⌃Tab opens the first");
-    for id in &order[1..] {
+    assert_eq!(w.route(), "/session/a1", "from a new chat with no tabs open, ⌃Tab opens the first");
+    w.press("ctrl+tab");
+    assert_eq!(w.route(), "/session/a1", "with only one tab open, ⌃Tab stays on that tab");
+    w.press("cmd+3");
+    assert_eq!(w.route(), "/session/a3");
+    w.press("cmd+5");
+    assert_eq!(w.route(), "/session/b2");
+    let tabs = ["a1", "a3", "b2"];
+    w.press("ctrl+tab");
+    assert_eq!(w.route(), format!("/session/{}", tabs[0]), "past the last open tab, wrap to the first");
+    for id in &tabs[1..] {
         w.press("ctrl+tab");
         assert_eq!(w.route(), format!("/session/{id}"));
     }
-    w.press("ctrl+tab");
-    assert_eq!(w.route(), "/session/a1", "past the last, round to the first");
     w.press("ctrl+shift+tab");
-    assert_eq!(w.route(), "/session/b2", "before the first, round to the last");
+    assert_eq!(w.route(), "/session/a3", "⇧Tab moves to previous open tab");
+    w.press("ctrl+shift+tab");
+    assert_eq!(w.route(), "/session/a1");
+    w.press("ctrl+shift+tab");
+    assert_eq!(w.route(), "/session/b2", "before the first open tab, wrap to the last");
+    w.press("cmd+n");
+    w.press("ctrl+tab");
+    assert_eq!(w.route(), "/session/a1", "from a new chat, ⌃Tab opens the first open tab");
     w.press("cmd+n");
     w.press("ctrl+shift+tab");
-    assert_eq!(w.route(), "/session/b2", "from a new chat, ⌃⇧Tab opens the last");
+    assert_eq!(w.route(), "/session/b2", "from a new chat, ⌃⇧Tab opens the last open tab");
     assert_eq!(w.press("cmd+shift+a").as_deref(), Some("shell.archive"));
     assert_eq!(w.route(), "/", "the session archived, a new chat");
     w.press("cmd+1");

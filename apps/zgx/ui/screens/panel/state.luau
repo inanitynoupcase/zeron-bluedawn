@@ -11,6 +11,10 @@ export type Tab = {
 	n: number?,
 	terminal: string?,
 	device: string?,
+	device_name: string?,
+	space: string?,
+	root: string?,
+	foreign: boolean?,
 	command: string?,
 	claim: string?,
 	run: { [string]: any }?,
@@ -136,6 +140,10 @@ function M.open(key: string, kind: Kind, extra: { [string]: any }?): string
 	end
 	if (kind == "side_chat" or kind == "subagent") and extra then
 		tab.chat, tab.title, tab.data = extra.chat, extra.title, extra.data
+	end
+	if kind == "files" and extra then
+		tab.device, tab.device_name = extra.device, extra.device_name
+		tab.space, tab.root, tab.foreign = extra.space, extra.root, extra.foreign
 	end
 	if kind == "terminal" and extra then
 		tab.title, tab.run = extra.title, extra.run

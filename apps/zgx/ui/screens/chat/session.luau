@@ -13,6 +13,7 @@ local FileLinks = require("@app/screens/chat/file_links")
 local LinkChips = require("@app/screens/chat/link_chips")
 local LinkMenu = require("@app/screens/chat/link_menu")
 local Find = require("@app/screens/chat/find")
+local Rewind = require("@app/screens/chat/rewind")
 local boundary = require("@app/screens/shell/boundary")
 
 local pictures = ReplyImages.for_session(function(): any
@@ -89,12 +90,34 @@ local function Session(id: Id?): Node
 		local r = FileLinks.resolve(target, if s then s.cwd else nil)
 		local panel: any = boundary.load("@app/screens/panel")
 		local id = which()
-		if r and not r.outside and panel and panel.open_file and id then
+		if r and panel and panel.open_file and id then
 			(panel.open_file :: any)(id, r.path, route.project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
 		end
 	end
 	ui.effect(function()
-		store.open(which())
+		local id = which()
+		ReplyImages.activate(id)
+		store.open(id)
+		Rewind.refresh(id)
+	end)
+	local last_running = ui.use_state(false)
+	ui.effect(function()
+		local id = which()
+		local s = store.session:get()
+		local now_running = s ~= nil and s.id == id and s.running == true
+		if last_running:peek() and not now_running and id then
+			Rewind.refresh(id)
+		end
+		if last_running:peek() ~= now_running then
+			last_running:set(now_running)
+		end
+	end)
+	ui.effect(function()
+		local id = which()
+		local prev = shared.shown:peek()
+		if prev and id and prev ~= id then
+			Rewind.clear_pending_edit(prev)
+		end
 	end)
 	ui.on_cleanup(function()
 		ui.after(0, function()
@@ -171,6 +194,12 @@ local function Session(id: Id?): Node
 		min_h = 0,
 		on_key = function(e): boolean
 			if e.key == "Escape" and not e.shift and not e.cmd and not e.alt then
+				local id = which()
+				local s = store.session:peek()
+				local is_running = s ~= nil and s.id == id and s.running == true
+				if Rewind.handle_escape(id, is_running, Find.open()) then
+					return true
+				end
 				return store.escape()
 			end
 			return false
@@ -219,6 +248,7 @@ local function Session(id: Id?): Node
 					grow = 1,
 					min_h = 0,
 					relative = true,
+					Rewind.UndoBanner(which),
 					T.Transcript {
 						measure = function(): number
 							return prefs.conversation_width:get() + 24
@@ -259,6 +289,18 @@ local function Session(id: Id?): Node
 								store.retry(s, message)
 							end
 						end,
+						on_edit_prompt = function(entry: string)
+							local s = which()
+							if s then
+								Rewind.open_edit(s, entry)
+							end
+						end,
+						on_rewind = function(entry: string)
+							local s = which()
+							if s then
+								Rewind.open_rewind(s, entry)
+							end
+						end,
 						on_attach = shared.attach_quote,
 						pictures = pictures,
 						sent_pictures = sent_pictures,
@@ -272,6 +314,10 @@ local function Session(id: Id?): Node
 						link_chip = LinkChips(function(): any
 							return store.session:peek()
 						end),
+						code_link = function(text: string): string?
+							local s = store.session:peek()
+							return FileLinks.code_link(text, if s then s.cwd else nil)
+						end,
 						link_menu = LinkMenu(open_link, function(): any
 							return store.session:peek()
 						end),
@@ -282,6 +328,8 @@ local function Session(id: Id?): Node
 			}
 		end, { w_full = true, grow = 1, min_h = 0 }),
 		lanes.Overlay(),
+		Rewind.Modal(),
+		Rewind.PickerModal(),
 	}
 end
 

@@ -82,12 +82,26 @@ function M.search(target: Target, query: string): any
 	return ui.call("files.search", { target = target, query = query })
 end
 
+function M.find_peer(device: string, name: string, limit: number?): any
+	return ui.call("files.find_peer", { device = device, name = name, limit = limit })
+end
+
 function M.create(target: Target, path: string, dir: boolean, checkout: string): any
 	return ui.call("files.create", { target = target, path = path, dir = dir, checkout = checkout })
 end
 
 function M.image(target: Target, path: string, checkout: string): any
 	return ui.call("files.image", { target = target, path = path, checkout = checkout })
+end
+
+function M.download(target: Target, path: string, name: string?, fallback_text: string?, fallback_image: string?): any
+	return ui.call("files.download", {
+		target = target,
+		path = path,
+		name = name,
+		fallback_text = fallback_text,
+		fallback_image = fallback_image,
+	})
 end
 
 function M.reveal(target: Target, path: string): any

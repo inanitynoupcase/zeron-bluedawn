@@ -241,6 +241,7 @@
       "fit": "Fit",
       "actual_size": "Actual Size",
       "copy_path": "Copy Path",
+      "download": "Save Copy As…",
       "reveal": "Reveal in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "open_in_editor": "Open in Editor",
       "find": "Find",
@@ -261,6 +262,19 @@
       "gone": {
         "title": "{name} was deleted",
         "body": "It's no longer on disk. Git still has it: restore it from the last commit to see it again."
+      },
+      "missing": {
+        "title": "{name} not found in this workspace",
+        "body": "It may live in another folder or on another device.",
+        "incomplete": "Search hit the result limit; narrow the path if needed.",
+        "search_on": "Search on {device}",
+        "searching_on": "Searching on {device}…",
+        "not_on_device": "{name} was not found on {device}.",
+        "unconfigured": "{device} has no peer search roots configured."
+      },
+      "ambiguous": {
+        "title": "Multiple files named {name}",
+        "body": "Choose which file to open."
       },
       "error": {
         "title": "Couldn't open {name}",
@@ -745,6 +759,9 @@
     },
     "transcript": {
       "copy_message": "Copy message",
+      "edit_prompt": "Edit prompt",
+      "rewind_here": "Rewind here",
+      "rewound": "Conversation rewound",
       "switched": "Switched from {from} to {to}",
       "message_from": "Message from",
       "not_delivered": "Not delivered — send again",
@@ -978,6 +995,7 @@
       "unavailable_hint": "Agents already set up keep working. Zeron will look again when it can.",
       "sign_in": "Sign in to {name}",
       "sign_in_hint": "Opens your browser to sign in.",
+      "checking": "Checking sign-in…",
       "banked_now_soon": "One starts the session and week over now.",
       "reset_using": "Using a reset…",
       "reset_failed": "Couldn't use the reset",
@@ -1923,6 +1941,8 @@
         "downloading_line": "You can keep working.",
         "ready": "Zeron {version} is ready",
         "ready_line": "Restart to finish. If you don't, it installs when you quit Zeron.",
+        "busy": "Waiting for active sessions",
+        "busy_line": "Finish or stop running sessions, then click Restart to update.",
         "restart": "Restart to update",
         "download_failed": "Couldn't download Zeron {version}",
         "held": "Zeron {version} can't be installed yet",
@@ -2393,7 +2413,7 @@
     },
     "voice": {
       "title": "Voice",
-      "terms": "speech dictation microphone model parakeet cohere hesitations fillers",
+      "terms": "speech dictation microphone model parakeet cohere hesitations fillers gemini cloud",
       "description": "Speak into the composer. Transcription runs on this device; audio is never saved or sent.",
       "couldnt": "Voice couldn't do that",
       "microphone": "Microphone",
@@ -2429,6 +2449,8 @@
         "unsupported": "This computer's processor can't run speech models (they need AVX2).",
         "downloading": "Downloading · {done} of {total}",
         "about_slow": "{size} · {n, plural, one {# language} other {# languages}} · Slower on this computer",
+        "about_cloud": "Cloud · Gemini AI Studio · {n, plural, one {# language} other {# languages}}",
+        "cloud_no_key": "Cloud · Enter a Gemini API key below",
         "mb": "{n} MB",
         "gb": "{n} GB",
         "download": "Download",
@@ -2468,6 +2490,17 @@
         "uk": "Ukrainian",
         "vi": "Vietnamese",
         "zh": "Chinese"
+      },
+      "cloud_key": {
+        "label": "Gemini API key",
+        "configured": "Configured",
+        "description_empty": "Enter a Gemini AI Studio key to enable cloud dictation (saved locally in voice-gemini-key).",
+        "description_file": "Saved locally ({hint}). Used for Gemini Flash-Lite cloud dictation.",
+        "description_env": "Loaded from environment ({hint}). Save a key here to override.",
+        "placeholder": "Paste Gemini API key…",
+        "placeholder_replace": "Enter new key to replace…",
+        "saved_toast": "Gemini API key saved",
+        "cleared_toast": "Saved Gemini API key cleared"
       }
     },
     "mcp": {
@@ -3267,6 +3300,38 @@
         "cloud_needs_project": "Cloud chats work in a project. Pick one Cloud can open."
       }
     },
+    "rewind": {
+      "title": "Rewind conversation",
+      "edit_title": "Edit prompt & revert files",
+      "picker_title": "Jump to an earlier prompt",
+      "loading": "Checking changed files…",
+      "removed_summary": "{n, plural, one {1 message will be removed from this point.} other {# messages will be removed from this point.}}",
+      "no_files": "No workspace file changes were captured after this prompt.",
+      "no_prompts": "No earlier prompts in this conversation yet.",
+      "chat_only": "Rewind chat only",
+      "edit_chat_only": "Edit prompt only",
+      "confirm": "Rewind",
+      "rewind_and_revert": "Rewind & revert ({n})",
+      "edit_and_revert": "Edit & revert ({n})",
+      "undo": "Undo",
+      "undo_banner": "{n, plural, one {Rewound · 1 message removed} other {Rewound · # messages removed}}",
+      "editing_with_files": "{n, plural, one {Editing earlier prompt · reverting 1 file on send} other {Editing earlier prompt · reverting # files on send}}",
+      "editing_chat_only": "Editing earlier prompt · chat only on send",
+      "cancel_edit": "Cancel",
+      "stop_first": "Stop the running turn before rewinding.",
+      "failed": "Couldn't rewind this conversation.",
+      "coverage_partial": "Only part of this workspace history was captured. Review the file list before reverting.",
+      "coverage_none": "No file snapshot was available for this turn. Only the conversation can be rewound.",
+      "overlap_warning": "Another active chat shares this folder. Conflicting files are unchecked by default.",
+      "action_restore": "Restore",
+      "action_delete": "Delete",
+      "action_recreate": "Recreate",
+      "action_edit": "Edit",
+      "action_rewind": "Rewind",
+      "status_conflict": "Conflict",
+      "status_overlap": "Overlap",
+      "status_unsupported": "Unsupported"
+    },
     "composer": {
       "account_not_switched": "Couldn't switch accounts",
       "placeholder": "Ask anything, @ to mention…",
@@ -3675,7 +3740,8 @@
       "cant_delete": "Files can't be deleted here",
       "not_deleted": "{name} couldn't be deleted",
       "not_revealed": "{name} couldn't be shown in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
-      "not_opened": "{name} couldn't be opened"
+      "not_opened": "{name} couldn't be opened",
+      "not_downloaded": "{name} couldn't be saved"
     }
   },
   "engine": {

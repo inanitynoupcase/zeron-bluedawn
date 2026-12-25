@@ -8,11 +8,12 @@ die() { echo "$*" >&2; exit 1; }
 
 WORKSPACE="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
 VERSION="${ZGX_VERSION:-}"
-[[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-beta\.([0-9]+))?$ ]] ||
-  die "ZGX_VERSION must be <x.y.z> or <x.y.z>-beta.<n>, not '$VERSION'"
+[[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(\.([0-9]+))?(-beta\.([0-9]+))?$ ]] ||
+  die "ZGX_VERSION must be <x.y.z>, <x.y.z.w>, or <x.y.z>-beta.<n>, not '$VERSION'"
 CORE="${BASH_REMATCH[1]}"
-NUMBER="${BASH_REMATCH[3]}"
-[[ "$CORE" == "$WORKSPACE" ]] || die "ZGX_VERSION $VERSION isn't the workspace's $WORKSPACE or a beta of it"
+CUSTOM_PATCH="${BASH_REMATCH[3]}"
+NUMBER="${BASH_REMATCH[5]}"
+[[ "$CORE" == "$WORKSPACE" ]] || die "ZGX_VERSION $VERSION isn't the workspace's $WORKSPACE or a patch/beta of it"
 ARCH="$(uname -m)"
 OUT_DIR="$ROOT/target/package-zgx"
 APP="$OUT_DIR/Zeron.app"
@@ -37,7 +38,7 @@ fi
 [[ -d "$ENGINE_SRC" ]] && ENGINE_BIN="$ENGINE_SRC/Contents/MacOS/Zeron Engine"
 [[ -x "$ENGINE_BIN" ]] || die "no engine at $ENGINE_BIN"
 ENGINE_VERSION="$("$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
-[[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || die "$ENGINE_BIN didn't say its version"
+[[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-beta\.[0-9]+)?$ ]] || die "$ENGINE_BIN didn't say its version"
 LC_ALL=C grep -aq "Multi-device controller for coding agents" "$ENGINE_BIN" ||
   die "the $ENGINE_VERSION engine predates the shared command line"
 ENGINE_BUILTINS_DIGEST=""
@@ -78,10 +79,15 @@ install -m 755 "$ENGINE_BIN" "$APP/Contents/MacOS/Zeron Engine"
 STABLE_BUILD=9999
 if [[ -n "$NUMBER" ]]; then
   (( 10#$NUMBER < STABLE_BUILD )) || die "beta number $NUMBER must stay below $STABLE_BUILD, the release's build"
+  BUNDLE_BUILD="$CORE.$NUMBER"
+elif [[ -n "$CUSTOM_PATCH" ]]; then
+  BUNDLE_BUILD="$CORE.$(( STABLE_BUILD + 10#$CUSTOM_PATCH ))"
+else
+  BUNDLE_BUILD="$CORE.$STABLE_BUILD"
 fi
 PLIST="$APP/Contents/Info.plist"
 sed "s/__VERSION__/$CORE/" "$ROOT/dist/macos/Info.plist" >"$PLIST"
-plutil -replace CFBundleVersion -string "$CORE.${NUMBER:-$STABLE_BUILD}" "$PLIST"
+plutil -replace CFBundleVersion -string "$BUNDLE_BUILD" "$PLIST"
 plutil -replace ZeronEngineVersion -string "$ENGINE_VERSION" "$PLIST"
 plutil -replace ZeronVersion -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "13.0" "$PLIST"
@@ -186,6 +192,11 @@ mkdir -p "$APP/Contents/Resources/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$ROOT/apps/zgx/fonts/"*-OFL.txt "$APP/Contents/Resources/licenses/fonts/"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/"
 cp "$ROOT/crates/voice/NOTICE.md" "$APP/Contents/Resources/licenses/speech-models.txt"
+
+if [[ -n "${ZERON_CUSTOM_RELEASES_URL:-}" ]]; then
+  python3 -c 'import json, os, sys; json.dump({"releases_url": os.environ["ZERON_CUSTOM_RELEASES_URL"].strip().rstrip("/")}, open(sys.argv[1], "w", encoding="utf-8"), indent=2)' \
+    "$APP/Contents/Resources/zeron-update.json"
+fi
 
 "$ROOT/scripts/macos-app-icon.sh" "$APP/Contents/Resources"
 

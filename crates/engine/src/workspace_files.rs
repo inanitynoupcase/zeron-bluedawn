@@ -232,6 +232,10 @@ fn bad_path(message: &str) -> WorkspaceFilesError {
     WorkspaceFilesError::BadParams(message.to_string())
 }
 
+fn has_git_ancestor(path: &Path) -> bool {
+    path.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 fn plain_folder_identity(device_id: &str, root: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(device_id.as_bytes());
@@ -351,9 +355,16 @@ impl WorkspaceFiles {
                         "chat space belongs to another device".into(),
                     )
                 })?;
+                let identity_fut = async {
+                    if has_git_ancestor(&cwd) {
+                        self.inner.repos.checkout_identity(&cwd).await.ok()
+                    } else {
+                        None
+                    }
+                };
                 let (checkout, identity) = tokio::join!(
                     self.inner.repos.workspace_checkout(&space_path, &cwd),
-                    self.inner.repos.checkout_identity(&cwd),
+                    identity_fut,
                 );
                 let root = checkout.ok_or_else(|| {
                     WorkspaceFilesError::Authorization(
@@ -386,28 +397,58 @@ impl WorkspaceFiles {
                             "checkoutPath is not a workspace checkout".into(),
                         )
                     })?;
-                let identity = self.inner.repos.checkout_identity(&root).await;
+                let identity = if has_git_ancestor(&root) {
+                    self.inner.repos.checkout_identity(&root).await.ok()
+                } else {
+                    None
+                };
                 (root, identity)
             }
         };
 
         match identity {
-            Ok(identity) => Ok(ResolvedWorkspace {
+            Some(identity) => Ok(ResolvedWorkspace {
                 checkout_id: identity.id,
                 root: identity.root,
             }),
-            Err(_) => Ok(ResolvedWorkspace {
+            None => Ok(ResolvedWorkspace {
                 checkout_id: plain_folder_identity(&self.inner.device_id, &root),
                 root,
             }),
         }
     }
 
+    pub(crate) async fn resolve_read_target(
+        &self,
+        target: &WorkspaceTarget,
+    ) -> Result<(ResolvedWorkspace, bool), WorkspaceFilesError> {
+        if target.chat_id.is_none()
+            && let Some(space_id) = target.space_id.as_deref()
+            && let Some(root_id) = space_id.strip_prefix(crate::peer_roots::PEER_ROOT_PREFIX)
+        {
+            if target.checkout_path.is_some() {
+                return Err(WorkspaceFilesError::BadParams(
+                    "checkoutPath does not apply to a peer search root".into(),
+                ));
+            }
+            let resolved =
+                crate::peer_roots::resolve_peer_root(self.inner.repos.data_dir(), root_id)?;
+            return Ok((
+                ResolvedWorkspace {
+                    checkout_id: plain_folder_identity(&self.inner.device_id, &resolved.root),
+                    root: resolved.root,
+                },
+                true,
+            ));
+        }
+        self.resolve_target(target).await.map(|w| (w, false))
+    }
+
     pub async fn list_directory(
         &self,
         request: ListWorkspaceDirectoryRequest,
     ) -> Result<WorkspaceDirectoryPage, WorkspaceFilesError> {
-        let workspace = self.resolve_target(&request.target).await?;
+        let (workspace, is_peer_root) = self.resolve_read_target(&request.target).await?;
         let directory = WorkspaceRelativePath::directory(&request.directory)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_on_drop = CancelOnDrop::new(cancel.clone());
@@ -418,6 +459,7 @@ impl WorkspaceFiles {
                 &directory,
                 request.include_ignored,
                 request.cursor.as_deref(),
+                is_peer_root,
                 &cancel,
             )
         })
@@ -426,10 +468,18 @@ impl WorkspaceFiles {
         cancel_on_drop.disarm();
         result.map(|mut page| {
             page.checkout_id = Some(workspace.checkout_id);
-            page.mutation_capabilities = Some(zeron_proto::WorkspaceMutationCapabilities {
-                move_entry: cfg!(any(target_os = "linux", target_os = "macos", windows)),
-                delete_entry: true,
-                create_entry: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+            page.mutation_capabilities = Some(if is_peer_root {
+                zeron_proto::WorkspaceMutationCapabilities {
+                    move_entry: false,
+                    delete_entry: false,
+                    create_entry: false,
+                }
+            } else {
+                zeron_proto::WorkspaceMutationCapabilities {
+                    move_entry: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+                    delete_entry: true,
+                    create_entry: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+                }
             });
             page
         })
@@ -498,8 +548,14 @@ impl WorkspaceFiles {
         &self,
         request: ReadWorkspaceFileRequest,
     ) -> Result<WorkspaceFileText, WorkspaceFilesError> {
-        let workspace = self.resolve_target(&request.target).await?;
-        let absolute = request.target.chat_id.is_some() && request.path.starts_with('/');
+        let (workspace, is_peer_root) = self.resolve_read_target(&request.target).await?;
+        let absolute =
+            !is_peer_root && request.target.chat_id.is_some() && is_absolute_read_path(&request.path);
+        if is_peer_root && is_absolute_read_path(&request.path) {
+            return Err(WorkspaceFilesError::BadParams(
+                "peer search root reads require a relative path".into(),
+            ));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_on_drop = CancelOnDrop::new(cancel.clone());
         let result = tokio::task::spawn_blocking(move || {
@@ -507,7 +563,15 @@ impl WorkspaceFiles {
                 return read_absolute_file_blocking(&workspace, &request.path, &cancel);
             }
             let relative = WorkspaceRelativePath::file(&request.path)?;
+            if is_peer_root && crate::peer_roots::is_sensitive_peer_path(relative.as_path()) {
+                return Err(WorkspaceFilesError::Authorization(
+                    "sensitive file blocked in peer root".into(),
+                ));
+            }
             let mut file = read_file_blocking(&workspace.root, &relative, &cancel)?;
+            if is_peer_root && file.read_only_reason.is_none() {
+                file.read_only_reason = Some(WorkspaceReadOnlyReason::OutsideWorkspace);
+            }
             file.checkout_id = workspace.checkout_id;
             Ok(file)
         })
@@ -521,8 +585,14 @@ impl WorkspaceFiles {
         &self,
         request: zeron_proto::ReadWorkspaceImageRequest,
     ) -> Result<zeron_proto::WorkspaceImageChunk, WorkspaceFilesError> {
-        let workspace = self.resolve_target(&request.target).await?;
-        let absolute = request.target.chat_id.is_some() && request.path.starts_with('/');
+        let (workspace, is_peer_root) = self.resolve_read_target(&request.target).await?;
+        let absolute =
+            !is_peer_root && request.target.chat_id.is_some() && is_absolute_read_path(&request.path);
+        if is_peer_root && is_absolute_read_path(&request.path) {
+            return Err(WorkspaceFilesError::BadParams(
+                "peer search root reads require a relative path".into(),
+            ));
+        }
         if !absolute
             && (request.expected_checkout_id.is_empty()
                 || request.expected_checkout_id != workspace.checkout_id)
@@ -550,7 +620,47 @@ impl WorkspaceFiles {
                 };
             }
             let relative = WorkspaceRelativePath::file(&request.path)?;
+            if is_peer_root && crate::peer_roots::is_sensitive_peer_path(relative.as_path()) {
+                return Err(WorkspaceFilesError::Authorization(
+                    "sensitive file blocked in peer root".into(),
+                ));
+            }
             read_image_blocking(&workspace.root, &relative, &request)
+        })
+        .await
+        .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?
+    }
+
+    pub async fn read_bytes(
+        &self,
+        request: zeron_proto::ReadWorkspaceBytesRequest,
+    ) -> Result<zeron_proto::WorkspaceBytesChunk, WorkspaceFilesError> {
+        let (workspace, is_peer_root) = self.resolve_read_target(&request.target).await?;
+        let absolute =
+            !is_peer_root && request.target.chat_id.is_some() && is_absolute_read_path(&request.path);
+        if is_peer_root && is_absolute_read_path(&request.path) {
+            return Err(WorkspaceFilesError::BadParams(
+                "peer search root reads require a relative path".into(),
+            ));
+        }
+        tokio::task::spawn_blocking(move || {
+            if absolute {
+                return match resolve_absolute_read(&workspace, &request.path)? {
+                    AbsoluteRead::Inside(relative) => {
+                        read_bytes_blocking(&workspace.root, &relative, &workspace.checkout_id, &request)
+                    }
+                    AbsoluteRead::Outside { base, relative } => {
+                        read_bytes_blocking(&base, &relative, &workspace.checkout_id, &request)
+                    }
+                };
+            }
+            let relative = WorkspaceRelativePath::file(&request.path)?;
+            if is_peer_root && crate::peer_roots::is_sensitive_peer_path(relative.as_path()) {
+                return Err(WorkspaceFilesError::Authorization(
+                    "sensitive file blocked in peer root".into(),
+                ));
+            }
+            read_bytes_blocking(&workspace.root, &relative, &workspace.checkout_id, &request)
         })
         .await
         .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?
@@ -562,8 +672,10 @@ impl WorkspaceFiles {
     ) -> Result<WriteWorkspaceFileOutcome, WorkspaceFilesError> {
         let bytes = encode_write_text(&request)?;
         let workspace = self.resolve_target(&request.target).await?;
-        if request.expected_checkout_id.is_empty()
-            || request.expected_checkout_id != workspace.checkout_id
+        let is_absolute = is_absolute_read_path(&request.path);
+        if !is_absolute
+            && (request.expected_checkout_id.is_empty()
+                || request.expected_checkout_id != workspace.checkout_id)
         {
             return Err(WorkspaceFilesError::Authorization(
                 "Workspace changed since this file was opened. Switch back to save your edits."
@@ -579,19 +691,53 @@ impl WorkspaceFiles {
                 "Workspace changed while waiting to save".into(),
             ));
         }
-        let relative = WorkspaceRelativePath::file(&request.path)?;
-        let key = WorkspaceFileKey {
-            checkout_id: workspace.checkout_id.clone(),
-            path: relative.as_path().to_path_buf(),
+        let (write_root, relative, lock_key, rewrite_path) = if is_absolute {
+            match resolve_absolute_read(&workspace, &request.path)? {
+                AbsoluteRead::Inside(relative) => {
+                    if request.expected_checkout_id.is_empty()
+                        || request.expected_checkout_id != workspace.checkout_id
+                    {
+                        return Err(WorkspaceFilesError::Authorization(
+                            "Workspace changed since this file was opened. Switch back to save your edits."
+                                .into(),
+                        ));
+                    }
+                    let key = WorkspaceFileKey {
+                        checkout_id: workspace.checkout_id.clone(),
+                        path: relative.as_path().to_path_buf(),
+                    };
+                    (workspace.root.clone(), relative, key, Some(request.path.clone()))
+                }
+                AbsoluteRead::Outside { base, relative } => {
+                    let canonical = base.join(relative.as_path());
+                    if !is_writable_outside_path(&canonical) {
+                        return Err(WorkspaceFilesError::Authorization(
+                            "Outside-workspace path is read-only".into(),
+                        ));
+                    }
+                    let key = WorkspaceFileKey {
+                        checkout_id: String::new(),
+                        path: canonical,
+                    };
+                    (base, relative, key, Some(request.path.clone()))
+                }
+            }
+        } else {
+            let relative = WorkspaceRelativePath::file(&request.path)?;
+            let key = WorkspaceFileKey {
+                checkout_id: workspace.checkout_id.clone(),
+                path: relative.as_path().to_path_buf(),
+            };
+            (workspace.root.clone(), relative, key, None)
         };
         let file_lock = {
             let mut locks = lock(&self.inner.write_locks);
             locks.retain(|_, slot| slot.strong_count() > 0);
-            if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+            if let Some(existing) = locks.get(&lock_key).and_then(Weak::upgrade) {
                 existing
             } else {
                 let file_lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(key, Arc::downgrade(&file_lock));
+                locks.insert(lock_key, Arc::downgrade(&file_lock));
                 file_lock
             }
         };
@@ -602,12 +748,18 @@ impl WorkspaceFiles {
         let result = tokio::task::spawn_blocking(move || {
             let _mutation_guard = mutation_guard;
             let _write_guard = write_guard;
-            write_file_blocking(&workspace.root, &relative, &expected_hash, &bytes, &cancel)
+            write_file_blocking(&write_root, &relative, &expected_hash, &bytes, &cancel)
         })
         .await
         .map_err(|error| WorkspaceFilesError::Io(format!("file write worker failed: {error}")))?;
         cancel_on_drop.disarm();
-        result
+        match (result, rewrite_path) {
+            (Ok(WriteWorkspaceFileOutcome::Written { mut file }), Some(orig_path)) => {
+                file.path = orig_path;
+                Ok(WriteWorkspaceFileOutcome::Written { file })
+            }
+            (other, _) => other,
+        }
     }
 
     pub async fn watch_files(
@@ -1110,6 +1262,7 @@ fn list_directory_blocking(
     directory: &WorkspaceRelativePath,
     include_ignored: bool,
     cursor: Option<&str>,
+    is_peer_root: bool,
     cancel: &AtomicBool,
 ) -> Result<WorkspaceDirectoryPage, WorkspaceFilesError> {
     let target = checked_directory(root, directory)?;
@@ -1143,6 +1296,9 @@ fn list_directory_blocking(
             .strip_prefix(root)
             .map_err(|_| WorkspaceFilesError::Authorization("entry escaped workspace".into()))?;
         if contains_git_component(relative) {
+            continue;
+        }
+        if is_peer_root && crate::peer_roots::is_sensitive_peer_path(relative) {
             continue;
         }
         if path_to_wire(relative)
@@ -1181,7 +1337,7 @@ fn list_directory_blocking(
             size: file_type.is_file().then_some(metadata.len()),
             modified_at: metadata.modified().ok().map(chrono::DateTime::from),
             ignored,
-            read_only: file_type.is_symlink() || !file_type.is_file(),
+            read_only: is_peer_root || file_type.is_symlink() || !file_type.is_file(),
         });
     }
 
@@ -1593,6 +1749,102 @@ fn read_image_blocking(
     })
 }
 
+fn file_revision_token(meta: &std::fs::Metadata) -> String {
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{secs}:{nanos}:{}:{}", meta.len(), meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{secs}:{nanos}", meta.len())
+    }
+}
+
+fn read_bytes_blocking(
+    root: &Path,
+    relative: &WorkspaceRelativePath,
+    checkout_id: &str,
+    request: &zeron_proto::ReadWorkspaceBytesRequest,
+) -> Result<zeron_proto::WorkspaceBytesChunk, WorkspaceFilesError> {
+    use base64::Engine as _;
+    use std::io::{Read, Seek, SeekFrom};
+    use zeron_proto::{MAX_WORKSPACE_DOWNLOAD_BYTES, WORKSPACE_DOWNLOAD_CHUNK_BYTES};
+
+    if request.offset > 0 && request.expected_revision.as_deref().is_none_or(str::is_empty) {
+        return Err(bad_path("Download continuation requires a file revision"));
+    }
+    let before = checked_file_metadata(root, relative)?;
+    let size = before.len();
+    if size > MAX_WORKSPACE_DOWNLOAD_BYTES {
+        return Err(WorkspaceFilesError::Unsupported(
+            "File exceeds 100 MiB download limit".into(),
+        ));
+    }
+    let revision = file_revision_token(&before);
+    if request
+        .expected_revision
+        .as_ref()
+        .is_some_and(|expected| expected != &revision)
+    {
+        return Err(WorkspaceFilesError::Io(
+            "File changed between chunks; retry download".into(),
+        ));
+    }
+    if request.offset > size {
+        return Err(bad_path("Invalid download offset"));
+    }
+
+    let mut file = std::fs::File::open(root.join(relative.as_path()))
+        .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?;
+    if !same_file_revision(&before, &opened) {
+        return Err(WorkspaceFilesError::Io("File changed before open".into()));
+    }
+
+    let mut buf = Vec::new();
+    if request.offset < size {
+        file.seek(SeekFrom::Start(request.offset))
+            .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?;
+        (&mut file)
+            .take(WORKSPACE_DOWNLOAD_CHUNK_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?;
+    }
+
+    let after = checked_file_metadata(root, relative)?;
+    let handle_after = file
+        .metadata()
+        .map_err(|e| WorkspaceFilesError::Io(e.to_string()))?;
+    if !same_file_revision(&before, &after) || !same_file_revision(&opened, &handle_after) {
+        return Err(WorkspaceFilesError::Io("File changed during read".into()));
+    }
+
+    let next_offset = request.offset.saturating_add(buf.len() as u64);
+    let done = next_offset >= size;
+    if !done && buf.is_empty() {
+        return Err(WorkspaceFilesError::Io(
+            "Unexpected EOF during chunked read".into(),
+        ));
+    }
+    Ok(zeron_proto::WorkspaceBytesChunk {
+        checkout_id: checkout_id.to_owned(),
+        revision,
+        data: base64::engine::general_purpose::STANDARD.encode(&buf),
+        next_offset,
+        size,
+        done,
+    })
+}
+
 enum AbsoluteRead {
     Inside(WorkspaceRelativePath),
     Outside {
@@ -1601,12 +1853,28 @@ enum AbsoluteRead {
     },
 }
 
+fn is_absolute_read_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/')
+}
+
 fn resolve_absolute_read(
     workspace: &ResolvedWorkspace,
     path: &str,
 ) -> Result<AbsoluteRead, WorkspaceFilesError> {
-    if path.len() > MAX_ABSOLUTE_PATH_BYTES
-        || path.len() == 1
+    let bytes = path.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/';
+    if !is_absolute_read_path(path)
+        || path.len() > MAX_ABSOLUTE_PATH_BYTES
+        || path == "/"
+        || (is_win_drive && path.len() == 3)
         || path.starts_with("//")
         || path.ends_with('/')
         || path.contains(['\\', '?'])
@@ -1640,6 +1908,111 @@ fn resolve_absolute_read(
         .map(|relative| AbsoluteRead::Outside { base, relative })
 }
 
+fn normalize_policy_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw
+        .strip_prefix("//?/")
+        .unwrap_or(&raw)
+        .trim_end_matches('/');
+    if stripped.len() >= 2 && stripped.as_bytes()[0].is_ascii_alphabetic() && stripped.as_bytes()[1] == b':' {
+        stripped.to_ascii_lowercase()
+    } else if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn path_is_within(path: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_writable_outside_path_with_home(
+    canonical: &Path,
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> bool {
+    let norm = normalize_policy_path(canonical);
+    if norm.is_empty() {
+        return false;
+    }
+    let norm_slash = format!("{norm}/");
+    for denied in [
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+        "d:/zeron-app",
+        "d:/zeron",
+        "d:/xoay",
+    ] {
+        if path_is_within(&norm, denied) {
+            return false;
+        }
+    }
+    for segment in [
+        "/$recycle.bin/",
+        "/system volume information/",
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.gh-alt/",
+        "/appdata/local/zeron/",
+        "/.local/share/zeron/",
+        "/library/application support/zeron/",
+    ] {
+        if norm_slash.contains(segment) {
+            return false;
+        }
+    }
+    if let Some(dd) = data_dir {
+        let dd_norm = normalize_policy_path(dd);
+        if path_is_within(&norm, &dd_norm) {
+            return false;
+        }
+    }
+    if let Some(h) = home {
+        let h_norm = normalize_policy_path(h);
+        for allowed_rel in [
+            ".gemini",
+            ".omp",
+            ".claude",
+            ".codex",
+            ".agents",
+            "documents/hermesknowledge",
+            "projects",
+        ] {
+            let root = format!("{h_norm}/{allowed_rel}");
+            if path_is_within(&norm, &root) {
+                return true;
+            }
+        }
+    }
+    let bytes = norm.as_bytes();
+    bytes.len() >= 3
+        && (b'd'..=b'z').contains(&bytes[0])
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+}
+
+fn is_writable_outside_path(canonical: &Path) -> bool {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let data_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|local| PathBuf::from(local).join("Zeron"));
+    is_writable_outside_path_with_home(canonical, home.as_deref(), data_dir.as_deref())
+}
+
 fn read_absolute_file_blocking(
     workspace: &ResolvedWorkspace,
     path: &str,
@@ -1652,8 +2025,9 @@ fn read_absolute_file_blocking(
             Ok(file)
         }
         AbsoluteRead::Outside { base, relative } => {
+            let canonical = base.join(relative.as_path());
             let mut file = read_file_blocking(&base, &relative, cancel)?;
-            if file.read_only_reason.is_none() {
+            if file.read_only_reason.is_none() && !is_writable_outside_path(&canonical) {
                 file.read_only_reason = Some(WorkspaceReadOnlyReason::OutsideWorkspace);
             }
             file.checkout_id = String::new();
@@ -2420,6 +2794,7 @@ mod tests {
             &WorkspaceRelativePath::directory("").unwrap(),
             false,
             None,
+            false,
             &no_cancel(),
         )
         .unwrap();
@@ -2433,6 +2808,7 @@ mod tests {
             &WorkspaceRelativePath::directory("").unwrap(),
             false,
             Some(&cursor),
+            false,
             &no_cancel(),
         )
         .unwrap();
@@ -2445,6 +2821,7 @@ mod tests {
             &WorkspaceRelativePath::directory("").unwrap(),
             false,
             Some(&cursor),
+            false,
             &no_cancel(),
         )
         .unwrap_err();
@@ -2466,6 +2843,7 @@ mod tests {
             &WorkspaceRelativePath::directory("").unwrap(),
             false,
             None,
+            false,
             &no_cancel(),
         )
         .unwrap();
@@ -2482,6 +2860,7 @@ mod tests {
             &WorkspaceRelativePath::directory("").unwrap(),
             true,
             None,
+            false,
             &no_cancel(),
         )
         .unwrap();
@@ -2923,7 +3302,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn resolved_workspace(root: &Path) -> ResolvedWorkspace {
         ResolvedWorkspace {
             checkout_id: "checkout-test".into(),
@@ -2978,6 +3357,85 @@ mod tests {
         let file = read_absolute_file_blocking(&workspace, &binary.to_string_lossy(), &no_cancel())
             .unwrap();
         assert_eq!(file.read_only_reason, Some(WorkspaceReadOnlyReason::Binary));
+    }
+
+    #[test]
+    fn outside_allowlist_policy_permits_user_config_and_blocks_system_and_zeron_data() {
+        let home = Path::new(r"C:\Users\DevUser");
+        let data = Path::new(r"C:\Users\DevUser\AppData\Local\Zeron");
+
+        for allowed in [
+            r"\\?\C:\Users\DevUser\.gemini\config\plugins\example-plugin\skills\demo\SKILL.md",
+            r"C:\Users\DevUser\.omp\agent\SYSTEM.md",
+            r"C:\Users\DevUser\.claude\settings.json",
+            r"C:\Users\DevUser\.codex\config.toml",
+            r"C:\Users\DevUser\.agents\skills\demo\SKILL.md",
+            r"C:\Users\DevUser\Documents\HermesKnowledge\index.md",
+            r"C:\Users\DevUser\projects\registry.md",
+            r"D:\workspace\README.md",
+            r"E:\notes\todo.md",
+        ] {
+            assert!(
+                is_writable_outside_path_with_home(Path::new(allowed), Some(home), Some(data)),
+                "expected allowed: {allowed}"
+            );
+        }
+
+        for denied in [
+            r"C:\Windows\System32\drivers\etc\hosts",
+            r"C:\Program Files\Git\etc\gitconfig",
+            r"C:\Program Files (x86)\Foo\bar.txt",
+            r"C:\ProgramData\Foo\bar.txt",
+            r"C:\Users\DevUser\AppData\Local\Zeron\voice-gemini-key",
+            r"C:\Users\DevUser\.ssh\id_ed25519",
+            r"C:\Users\DevUser\.gnupg\gpg.conf",
+            r"C:\Users\DevUser\.aws\credentials",
+            r"C:\Users\DevUser\.gh-alt\hosts.yml",
+            r"D:\zeron-app\zeron.exe",
+            r"D:\Zeron\beta\0.3.33\package-manifest.json",
+            r"D:\Xoay\data.txt",
+            r"D:\$RECYCLE.BIN\foo.txt",
+            r"D:\System Volume Information\foo.txt",
+            r"C:\Users\DevUser\Desktop\other.txt",
+        ] {
+            assert!(
+                !is_writable_outside_path_with_home(Path::new(denied), Some(home), Some(data)),
+                "expected denied: {denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_absolute_write_persists_and_detects_stale_hash() {
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("SKILL.md");
+        std::fs::write(&target, b"v1\n").unwrap();
+        let canonical_root = std::fs::canonicalize(workspace_dir.path()).unwrap();
+        let workspace = resolved_workspace(&canonical_root);
+        let abs = std::fs::canonicalize(&target)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let abs = abs.strip_prefix("//?/").unwrap_or(&abs).to_owned();
+
+        let AbsoluteRead::Outside { base, relative } =
+            resolve_absolute_read(&workspace, &abs).unwrap()
+        else {
+            panic!("expected outside read");
+        };
+        let initial = read_file_blocking(&base, &relative, &no_cancel()).unwrap();
+        let initial_hash = initial.content_hash.as_deref().unwrap();
+        let ok = write_file_blocking(&base, &relative, initial_hash, b"v2\n", &no_cancel())
+            .unwrap();
+        assert!(matches!(ok, WriteWorkspaceFileOutcome::Written { .. }));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2\n");
+
+        let stale =
+            write_file_blocking(&base, &relative, initial_hash, b"v3\n", &no_cancel())
+                .unwrap();
+        assert!(matches!(stale, WriteWorkspaceFileOutcome::Conflict { .. }));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2\n");
     }
 
     #[cfg(unix)]
@@ -3110,6 +3568,46 @@ mod tests {
             panic!("expected inside resolution");
         };
         assert_eq!(relative.wire_path(), "in.png");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absolute_read_inside_and_outside_workspace() {
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        std::fs::write(workspace_dir.path().join("inside.md"), b"inside\n").unwrap();
+        std::fs::write(outside_dir.path().join("report.md"), b"outside\n").unwrap();
+        let canonical_root = std::fs::canonicalize(workspace_dir.path()).unwrap();
+        let workspace = resolved_workspace(&canonical_root);
+
+        let to_posix = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            s.strip_prefix("//?/").unwrap_or(&s).to_owned()
+        };
+
+        let inside = to_posix(&std::fs::canonicalize(workspace_dir.path().join("inside.md")).unwrap());
+        let file = read_absolute_file_blocking(&workspace, &inside, &no_cancel()).unwrap();
+        assert_eq!(file.text.as_deref(), Some("inside\n"));
+        assert_eq!(file.path, "inside.md");
+        assert_eq!(file.checkout_id, "checkout-test");
+        assert!(file.read_only_reason.is_none());
+
+        let outside = to_posix(&std::fs::canonicalize(outside_dir.path().join("report.md")).unwrap());
+        let file = read_absolute_file_blocking(&workspace, &outside, &no_cancel()).unwrap();
+        assert_eq!(file.text.as_deref(), Some("outside\n"));
+        assert_eq!(
+            file.read_only_reason,
+            Some(WorkspaceReadOnlyReason::OutsideWorkspace)
+        );
+        assert_eq!(file.checkout_id, "");
+        assert_eq!(file.path, outside);
+
+        for bad in ["C:/", "C:/a/../b.md", "C:/a\\b.md", "//double/slash.md", "/"] {
+            assert!(
+                read_absolute_file_blocking(&workspace, bad, &no_cancel()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     fn write_request(
@@ -3741,5 +4239,244 @@ mod image_tests {
                 .is_err()
             );
         }
+    }
+
+    fn bytes_request(path: &str) -> zeron_proto::ReadWorkspaceBytesRequest {
+        zeron_proto::ReadWorkspaceBytesRequest {
+            target: WorkspaceTarget {
+                chat_id: Some("chat".into()),
+                space_id: None,
+                checkout_path: None,
+            },
+            path: path.into(),
+            offset: 0,
+            expected_revision: None,
+        }
+    }
+
+    #[test]
+    fn read_bytes_streams_multi_chunk_binary_file() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let total = zeron_proto::WORKSPACE_DOWNLOAD_CHUNK_BYTES + 123;
+        let expected: Vec<u8> = (0..total)
+            .map(|i| match i % 4 {
+                0 => 0x00,
+                1 => 0xFF,
+                _ => (i % 251) as u8,
+            })
+            .collect();
+        std::fs::write(root.join("archive.bin"), &expected).unwrap();
+        let path = WorkspaceRelativePath::file("archive.bin").unwrap();
+        let mut req = bytes_request("archive.bin");
+        let mut out = Vec::new();
+        loop {
+            let chunk = read_bytes_blocking(&root, &path, "checkout", &req).unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.data)
+                .unwrap();
+            out.extend_from_slice(&decoded);
+            if chunk.done {
+                assert_eq!(chunk.next_offset, total as u64);
+                assert_eq!(chunk.size, total as u64);
+                break;
+            }
+            req.offset = chunk.next_offset;
+            req.expected_revision = Some(chunk.revision);
+        }
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn read_bytes_handles_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("empty.bin"), b"").unwrap();
+        let path = WorkspaceRelativePath::file("empty.bin").unwrap();
+        let chunk = read_bytes_blocking(&root, &path, "checkout", &bytes_request("empty.bin")).unwrap();
+        assert!(chunk.done);
+        assert_eq!(chunk.size, 0);
+        assert_eq!(chunk.next_offset, 0);
+        assert!(chunk.data.is_empty());
+    }
+
+    #[test]
+    fn read_bytes_rejects_revision_mismatch_between_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("blob.bin"),
+            vec![1u8; zeron_proto::WORKSPACE_DOWNLOAD_CHUNK_BYTES + 10],
+        )
+        .unwrap();
+        let path = WorkspaceRelativePath::file("blob.bin").unwrap();
+        let mut req = bytes_request("blob.bin");
+        let first = read_bytes_blocking(&root, &path, "checkout", &req).unwrap();
+        assert!(!first.done);
+        req.offset = first.next_offset;
+        assert!(read_bytes_blocking(&root, &path, "checkout", &req).is_err());
+        std::fs::write(
+            root.join("blob.bin"),
+            vec![2u8; zeron_proto::WORKSPACE_DOWNLOAD_CHUNK_BYTES + 12],
+        )
+        .unwrap();
+        req.expected_revision = Some(first.revision);
+        assert!(read_bytes_blocking(&root, &path, "checkout", &req).is_err());
+    }
+
+    #[test]
+    fn read_bytes_rejects_file_over_download_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = std::fs::File::create(root.join("huge.bin")).unwrap();
+        file.set_len(zeron_proto::MAX_WORKSPACE_DOWNLOAD_BYTES + 1)
+            .unwrap();
+        let path = WorkspaceRelativePath::file("huge.bin").unwrap();
+        let err = read_bytes_blocking(&root, &path, "checkout", &bytes_request("huge.bin"))
+            .unwrap_err();
+        assert!(matches!(err, WorkspaceFilesError::Unsupported(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn peer_root_allows_read_only_and_blocks_sensitive_and_mutations() {
+        let data = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(peer_dir.path().join("sub")).unwrap();
+        std::fs::write(peer_dir.path().join("sub/extraction.py"), b"print(1)\n").unwrap();
+        std::fs::write(peer_dir.path().join(".env"), b"SECRET=1\n").unwrap();
+        let config = serde_json::json!({
+            "roots": [{ "id": "shared-repo", "label": "SharedRepo", "path": peer_dir.path().to_string_lossy() }]
+        });
+        std::fs::write(
+            data.path().join(crate::peer_roots::CONFIG_FILE),
+            config.to_string(),
+        )
+        .unwrap();
+
+        let repos = crate::Repos::new(data.path(), "dev-1");
+        let host = WorkspaceHost::open(
+            Arc::new(zeron_sync::DocsStore::open(&data.path().join("docs")).unwrap()),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "dev-1".into(),
+                device_name: "Dev 1".into(),
+                platform: "windows".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: true,
+            },
+        )
+        .unwrap();
+        let files = WorkspaceFiles::new(repos, host, "dev-1");
+        let target = WorkspaceTarget {
+            chat_id: None,
+            space_id: Some("peer-root:shared-repo".into()),
+            checkout_path: None,
+        };
+
+        let read = files
+            .read_file(ReadWorkspaceFileRequest {
+                target: target.clone(),
+                path: "sub/extraction.py".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.text.as_deref(), Some("print(1)\n"));
+        assert_eq!(
+            read.read_only_reason,
+            Some(WorkspaceReadOnlyReason::OutsideWorkspace)
+        );
+
+        let sens = files
+            .read_file(ReadWorkspaceFileRequest {
+                target: target.clone(),
+                path: ".env".into(),
+            })
+            .await;
+        assert!(matches!(sens, Err(WorkspaceFilesError::Authorization(_))));
+
+        let abs = files
+            .read_file(ReadWorkspaceFileRequest {
+                target: target.clone(),
+                path: peer_dir
+                    .path()
+                    .join("sub/extraction.py")
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+            .await;
+        assert!(matches!(abs, Err(WorkspaceFilesError::BadParams(_))));
+
+        let listed = files
+            .list_directory(ListWorkspaceDirectoryRequest {
+                target: target.clone(),
+                directory: String::new(),
+                include_ignored: true,
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert!(listed.entries.iter().all(|e| e.name != ".env"));
+        assert!(listed.entries.iter().all(|e| e.read_only));
+        assert_eq!(
+            listed.mutation_capabilities.unwrap().move_entry,
+            false
+        );
+
+        assert!(
+            files
+                .write_file(WriteWorkspaceFileRequest {
+                    expected_checkout_id: read.checkout_id.clone(),
+                    target: target.clone(),
+                    path: "sub/extraction.py".into(),
+                    text: "bad".into(),
+                    expected_content_hash: read.content_hash.unwrap_or_default(),
+                    encoding: WorkspaceWritableEncoding::Utf8,
+                    line_ending: WorkspaceWritableLineEnding::Lf,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            files
+                .create_entry(zeron_proto::CreateWorkspaceEntryRequest {
+                    operation_id: "op1".into(),
+                    expected_checkout_id: read.checkout_id.clone(),
+                    target: target.clone(),
+                    path: "new.txt".into(),
+                    kind: WorkspaceEntryKind::File,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            files
+                .delete_entry(zeron_proto::DeleteWorkspaceEntryRequest {
+                    operation_id: "op2".into(),
+                    expected_checkout_id: read.checkout_id.clone(),
+                    target: target.clone(),
+                    path: "sub/extraction.py".into(),
+                    expected_source_revision: String::new(),
+                    expected_kind: WorkspaceEntryKind::File,
+                    recursive: false,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            files
+                .move_entry(zeron_proto::MoveWorkspaceEntryRequest {
+                    operation_id: "op3".into(),
+                    expected_checkout_id: read.checkout_id.clone(),
+                    target,
+                    source_path: "sub/extraction.py".into(),
+                    destination_path: "sub/moved.py".into(),
+                    expected_source_revision: String::new(),
+                    expected_kind: WorkspaceEntryKind::File,
+                })
+                .await
+                .is_err()
+        );
     }
 }

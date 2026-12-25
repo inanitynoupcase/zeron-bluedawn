@@ -10,6 +10,9 @@ local prefs = require("@app/screens/settings/prefs")
 local api = require("@app/screens/files/api")
 local paths = require("@app/screens/files/paths")
 
+local resolve = require("@app/screens/files/resolve")
+local sessions = require("@account/sessions")
+
 type Workspace = Workspace.Workspace
 type View = Workspace.View
 
@@ -23,6 +26,8 @@ do
 	end
 end
 
+export type ForeignTarget = { device: string, device_name: string?, space: string?, root: string? }
+
 export type Props = {
 	project: any?,
 	session: any?,
@@ -32,6 +37,8 @@ export type Props = {
 	initial: string?,
 	open_elsewhere: ((path: string) -> boolean)?,
 	on_add_to_chat: ((paths: { string }, root: string?) -> ())?,
+	foreign_target: ForeignTarget?,
+	on_open_foreign: ((ref: any) -> ())?,
 	escape_hint: string?,
 	[any]: any,
 }
@@ -55,7 +62,17 @@ local tree_shown = ui.persist("files_tree", true)
 
 type Where = { key: string, target: api.Target, name: string }
 
-local function where_of(project: any, session: any): Where?
+local function where_of(project: any, session: any, foreign_target: ForeignTarget?): Where?
+	if foreign_target and foreign_target.device then
+		local root = foreign_target.root
+		local folder_label = (if root and root ~= "" then string.match(string.gsub(root, "\\", "/"), "([^/]+)/?$") else nil)
+			or foreign_target.space
+			or ""
+		local dev_label = foreign_target.device_name or foreign_target.device
+		local target: api.Target = { device = foreign_target.device, space = foreign_target.space, root = root }
+		local key = `foreign:{foreign_target.device}:{foreign_target.space or root or ""}`
+		return { key = key, target = target, name = `{dev_label} / {folder_label}` }
+	end
 	local target = paths.target_of(project, session)
 	if not target then
 		return nil
@@ -184,7 +201,11 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			w.target = now.target
 		end
 	end)
-	ui.on_cleanup(Workspace.watch(w))
+	local is_foreign = props.foreign_target ~= nil
+	local is_peer_root = type(w.target.space) == "string" and string.sub(w.target.space, 1, 10) == "peer-root:"
+	if not is_peer_root then
+		ui.on_cleanup(Workspace.watch(w))
+	end
 	ui.after(0, function()
 		if not w.listed then
 			Workspace.load(w, "")
@@ -236,10 +257,25 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 
 	local radius = props.radius
 	local function here(): boolean
-		return w.here:get()
+		return not is_foreign and w.here:get()
 	end
 	local function session_id(): string?
 		return w.target.chat
+	end
+	local function other_devices(): { { id: string, name: string } }
+		local now = sessions.now:get()
+		local cur = w.target.device or now.here
+		local out: { { id: string, name: string } } = {}
+		for _, d in now.devices or {} do
+			if d.id ~= cur and d.online == true then
+				table.insert(out, { id = d.id, name = d.name or d.id })
+			end
+		end
+		return out
+	end
+	local function search_device(dev_id: string, dev_name: string, query_path: string, cb: (any) -> ())
+		local projects = sessions.now:peek().projects or {}
+		resolve.search_peer(dev_id, dev_name, query_path, projects, cb)
 	end
 	local function more_menu(path: string, kind: string): { any }
 		if not menus then
@@ -252,6 +288,9 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 	end
 	local function open_external(path: string)
 		Workspace.open_external(w, path)
+	end
+	local function download(path: string, done: ((boolean) -> ())?)
+		Workspace.download(w, v, path, done)
 	end
 	local pane = FilesPane {
 		id = "files-pane",
@@ -312,11 +351,25 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			drafts = w.drafts,
 			places = w.places,
 			root = w.name,
+			root_path = w.target.root,
+			readonly = if is_foreign then true else nil,
+			disable_html_preview = is_foreign,
+			foreign_device = if is_foreign and props.foreign_target
+				then (props.foreign_target.device_name or props.foreign_target.device)
+				else nil,
+			other_devices = if props.on_open_foreign then other_devices else nil,
+			on_search_device = if props.on_open_foreign then search_device else nil,
+			on_pick_local = function(picked: string)
+				v.active:set(picked)
+			end,
+			on_pick_foreign = props.on_open_foreign,
 			limit = LIMIT,
 			hooks = { actions = "files.header.actions" },
-			on_save = function(path: string, text: string)
-				Workspace.save(v, path, text)
-			end,
+			on_save = if is_foreign
+				then nil
+				else function(path: string, text: string)
+					Workspace.save(v, path, text)
+				end,
 			wrap_default = function(): boolean
 				return prefs.word_wrap:get()
 			end,
@@ -413,7 +466,7 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 				return Workspace.picture(w, path, src)
 			end,
 			on_link = function(path: string, target: string)
-				local to = Workspace.relative(path, target)
+				local to = Workspace.link_target(w, path, target)
 				if not to or to == path then
 					return
 				end
@@ -446,9 +499,10 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			on_discard = function(path: string)
 				Workspace.discard(v, path)
 			end,
-			on_reveal = reveal,
-			on_open_default = open_external,
-			on_open_editor = open_external,
+			on_reveal = if is_foreign then nil else reveal,
+			on_open_default = if is_foreign then nil else open_external,
+			on_open_editor = if is_foreign then nil else open_external,
+			on_download = download,
 			openable = here,
 			more_menu = more_menu :: any,
 		},
@@ -493,14 +547,14 @@ local Folder = ui.component(function(props: Props): Node
 		project, session = route.project, route.session
 	end
 	local here = ui.computed(function(): Where?
-		return where_of(project, session)
+		return where_of(project, session, props.foreign_target)
 	end)
 	local function now(): Where?
 		return here:get()
 	end
 	local box: { [any]: any } = {}
 	for k, v in props do
-		if k ~= "project" and k ~= "session" and k ~= "radius" and k ~= "children" and k ~= "view" and k ~= "on_open_in_new_tab" and k ~= "initial" and k ~= "open_elsewhere" and k ~= "on_add_to_chat" and k ~= "escape_hint" then
+		if k ~= "project" and k ~= "session" and k ~= "radius" and k ~= "children" and k ~= "view" and k ~= "on_open_in_new_tab" and k ~= "initial" and k ~= "open_elsewhere" and k ~= "on_add_to_chat" and k ~= "escape_hint" and k ~= "foreign_target" and k ~= "on_open_foreign" then
 			box[k] = v
 		end
 	end

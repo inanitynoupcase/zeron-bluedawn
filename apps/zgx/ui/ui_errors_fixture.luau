@@ -10,6 +10,8 @@ local ModelPicker = require("@ds/model_picker")
 local Settings = require("@ds/settings")
 local ComposerAsk = require("@ds/composer_ask")
 local GitChanges = require("@ds/git_changes")
+local FileViewer = require("@ds/file_viewer")
+local Rewind = require("@app/screens/chat/rewind")
 local TabStrip = require("@ds/tab_strip")
 local session_tabs = require("@app/screens/shell/session_tabs")
 local sessions = require("@account/sessions")
@@ -26,6 +28,10 @@ local ask_chosen = ui.state("ui_errors_ask_chosen", {} :: { [string]: boolean })
 local git_wrap = ui.state("ui_errors_git_wrap", true)
 local git_split = ui.state("ui_errors_git_split", false)
 local git_files_mode = ui.state("ui_errors_git_files_mode", "both")
+local fv_mode = ui.state("ui_errors_fv_mode", "ready")
+local fv_picked_local = ui.state("ui_errors_fv_picked_local", "")
+local fv_picked_foreign = ui.state("ui_errors_fv_picked_foreign", "")
+local fv_downloaded = ui.state("ui_errors_fv_downloaded", "")
 local activity_mount = ui.state("ui_errors_activity_mount", "v1" :: string?)
 local each_list = ui.state("ui_errors_each_list", {
 	{ id = "row-1", label = "First row" },
@@ -493,6 +499,96 @@ return ui.scroll {
 						return dup_git_lines_1
 					end
 					return dup_git_lines_2
+				end,
+			},
+		},
+		ui.column {
+			w_full = true,
+			Rewind.UndoBanner(function(): string?
+				return "c1"
+			end),
+			ui.text {
+				function(): string
+					local n = Rewind.edit_notice("c1")
+					return if n then n.text else ""
+				end,
+				literal = true,
+			},
+			Rewind.Modal(),
+			Rewind.PickerModal(),
+		},
+		ui.column {
+			w_full = true,
+			h = 420,
+			FileViewer {
+				w_full = true,
+				h_full = true,
+				doc = function(): any
+					local mode = fv_mode:get()
+					if mode == "missing" then
+						return { path = "resource_previews.md", state = "missing" }
+					elseif mode == "ambiguous" then
+						return {
+							path = "resource_previews.md",
+							state = "ambiguous",
+							candidates = {
+								{ path = "docs/resource_previews.md" },
+								{ path = "notes/resource_previews.md" },
+							},
+						}
+					elseif mode == "binary" then
+						return {
+							path = "archive.tar.gz",
+							state = "binary",
+							size = 1048576,
+						}
+					elseif mode == "large" then
+						return {
+							path = "huge.log",
+							state = "large",
+							size = 12 * 1024 * 1024,
+						}
+					end
+					return {
+						path = "resource_previews.md",
+						state = "ready",
+						text = "preview-ready-body",
+						size = 18,
+					}
+				end,
+				readonly = true,
+				disable_html_preview = false,
+				foreign_device = "PEER-HOST",
+				other_devices = function()
+					return { { id = "dev-vps", name = "PEER-HOST" } }
+				end,
+				on_search_device = function(device_id: string, device_name: string, path: string, cb: (any) -> ())
+					cb({
+						configured = true,
+						incomplete = false,
+						hits = {
+							{
+								device = device_id,
+								device_name = device_name,
+								space = "peer-root:shared-repo",
+								root = "C:\\SharedRepo",
+								label = "SharedRepo",
+								path = path,
+							},
+						},
+					})
+				end,
+				on_pick_local = function(path: string)
+					fv_picked_local:set(path)
+				end,
+				on_pick_foreign = function(ref: any)
+					fv_picked_foreign:set(`{ref.device_name}:{ref.space}:{ref.path}`)
+				end,
+				on_download = function(path: string, done: ((boolean) -> ())?)
+					fv_downloaded:set(path)
+					if done then
+						done(true)
+					end
 				end,
 			},
 		},

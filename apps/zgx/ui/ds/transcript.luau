@@ -22,7 +22,7 @@ local locale = require("@self/locale")
 export type Tool = Activity.Tool
 export type Message = {
 	id: string,
-	role: "user" | "assistant" | "switch" | "wake",
+	role: "user" | "assistant" | "switch" | "wake" | "rewind",
 	text: string,
 	attachments: { UserMessage.Attachment }?,
 	at: string?,
@@ -54,6 +54,8 @@ export type Props = {
 	on_mention: ((q: Quote.Quote) -> ())?,
 	on_attach: ((q: Quote.Quote) -> ())?,
 	on_retry: ((id: string) -> ())?,
+	on_edit_prompt: ((id: string) -> ())?,
+	on_rewind: ((id: string) -> ())?,
 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
 	on_jump: (() -> ())?,
 	on_jump_width: ((w: number?) -> ())?,
@@ -74,6 +76,7 @@ export type Props = {
 	open_sender: ((chat: string, title: string) -> ())?,
 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	code_link: ((text: string) -> string?)?,
 	find: TranscriptFind?,
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
 }
@@ -156,7 +159,13 @@ local LANE_TOP = 8
 
 local COPIED = ui.state("transcript_copied", {} :: { [string]: boolean })
 
-local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
+local function strip(
+	m: Message,
+	row: State<Message>,
+	hovered: () -> boolean,
+	on_edit_prompt: ((id: string) -> ())?,
+	on_rewind: ((id: string) -> ())?
+): Node
 	local mine = m.role == "user"
 	local function set_copied(on: boolean)
 		local all = table.clone(COPIED:peek())
@@ -182,6 +191,29 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 			set_copied(false)
 		end)
 	end
+	local function action_button(label_key: string, icon_name: Icon.Name, on_press: () -> ()): Node
+		return ui.button {
+			label = locale.t(label_key),
+			tooltip = locale.s(label_key),
+			w = 24,
+			h = 24,
+			p = 0,
+			items = "center",
+			justify = "center",
+			rounded = "$radius.md",
+			bg = "#00000000",
+			color = "$text.secondary",
+			hover = { bg = "$zeron.secondary.bg" },
+			active = { bg = "$zeron.secondary.hover" },
+			focus = control.ring,
+			cursor = "pointer",
+			on_click = on_press,
+			Icon {
+				name = icon_name,
+				size = 14,
+			},
+		}
+	end
 	return ui.row {
 		w_full = true,
 		h = LANE,
@@ -191,7 +223,8 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 		selectable = false,
 		ui.presence(function(): string?
 			local now = row:get()
-			return if hovered() and (now.at or now.copy) and not now.streaming then "shown" else nil
+			local has_prompt_actions = mine and (on_edit_prompt ~= nil or on_rewind ~= nil)
+			return if hovered() and (now.at or now.copy or has_prompt_actions) and not now.streaming then "shown" else nil
 		end, function(): Node
 			return ui.row {
 				class = "message-actions",
@@ -205,6 +238,16 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 					color = "$text.secondary",
 					opacity = ui.raw(0.55, "Zeron's timestamp: the muted ink at 55%"),
 				},
+				if mine and on_edit_prompt
+					then action_button("ds.transcript.edit_prompt", "pen", function()
+						on_edit_prompt(row:peek().id)
+					end)
+					else nil,
+				if mine and on_rewind
+					then action_button("ds.transcript.rewind_here", "restart", function()
+						on_rewind(row:peek().id)
+					end)
+					else nil,
 				ui.show(
 					function(): boolean
 						return row:get().copy ~= nil
@@ -269,6 +312,26 @@ local function seam(m: Message): Node
 				Icon { name = "arrow-right", size = 12 },
 			},
 			switch_side(m.to, m.to_mark),
+		},
+	}
+end
+
+local function rewind_seam(m: Message): Node
+	local text = if m.text ~= "" then m.text else locale.s("ds.transcript.rewound")
+	return ui.row {
+		role = "status",
+		label = text,
+		w_full = true,
+		justify = "center",
+		ui.row {
+			gap = "$space.2",
+			items = "center",
+			min_w = 0,
+			text_size = "$font.size.sm",
+			color = "$text.secondary",
+			selectable = false,
+			Icon { name = "restart", size = 12 },
+			ui.text { text, literal = true, truncate = true },
 		},
 	}
 end
@@ -568,6 +631,7 @@ type View = {
 	shown_pictures: ReplyPicture.Pictures?,
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+	code_link: ((text: string) -> string?)?,
 	open_subagent: ((sub: any) -> ())?,
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
 	open_chat: ((chat: string, title: string) -> ())?,
@@ -780,6 +844,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			open = if view then view.open else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
+			code_link = if view then view.code_link else nil,
 			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
 			group = `reply:{m.id}`,
 		}
@@ -1155,6 +1220,7 @@ local function reply(
 			open = if view then view.open else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
+			code_link = if view then view.code_link else nil,
 			find = if view and view.find then view.find(`{m.id}:r`) else nil,
 			group = `reply:{m.id}`,
 			track = track(m.id),
@@ -1312,7 +1378,7 @@ local function Transcript(props: Props): Node
 			return nil
 		end
 		local prev = messages:at(prompt_idx - 1)
-		if prev and prev.role == "switch" then
+		if prev and (prev.role == "switch" or prev.role == "rewind") then
 			return prev
 		end
 		return nil
@@ -2135,7 +2201,7 @@ local function Transcript(props: Props): Node
 			end
 			if mine and index:get() > 1 then
 				local prev = messages:at(index:get() - 1)
-				if prev and prev.role == "switch" then
+				if prev and (prev.role == "switch" or prev.role == "rewind") then
 					return SEAM_GAP
 				end
 			end
@@ -2144,7 +2210,7 @@ local function Transcript(props: Props): Node
 		local function hovered(): boolean
 			return hover:get() == m.id
 		end
-		if mine or m.role == "switch" then
+		if mine or m.role == "switch" or m.role == "rewind" then
 			tops[m.id] = outer
 			ui.on_cleanup(function()
 				tops[m.id] = nil
@@ -2204,7 +2270,7 @@ local function Transcript(props: Props): Node
 				w_full = true,
 				max_w = measure,
 				min_w = 0,
-				on_hover = if m.role == "switch"
+				on_hover = if m.role == "switch" or m.role == "rewind"
 					then nil
 					else function(inside: boolean)
 						if inside then
@@ -2214,6 +2280,7 @@ local function Transcript(props: Props): Node
 						end
 					end,
 				if m.role == "switch" then seam(m)
+					elseif m.role == "rewind" then rewind_seam(m)
 					elseif m.role == "wake" then ui.column {
 						w_full = true,
 						provide = { message = m.id },
@@ -2237,10 +2304,10 @@ local function Transcript(props: Props): Node
 							pictures = props.sent_pictures,
 							find = if find_for then find_for(`{m.id}:u`) else nil,
 						},
-						strip(m, state, hovered),
+						strip(m, state, hovered, props.on_edit_prompt, props.on_rewind),
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
+					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, code_link = props.code_link, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
 			},
 		}
 	end

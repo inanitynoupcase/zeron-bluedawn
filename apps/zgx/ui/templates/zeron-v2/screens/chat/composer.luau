@@ -13,6 +13,8 @@ local shared = require("@app/screens/chat/shared")
 local sessions = require("@account/sessions")
 local cloud = require("@account/cloud")
 local LinkNotice = require("@app/screens/chat/link_notice")
+local Find = require("@app/screens/chat/find")
+local Rewind = require("@app/screens/chat/rewind")
 local CloudTray = require("@app/screens/chat/cloud_tray")
 local Held = require("@app/screens/chat/held")
 local CloudMachine = require("@app/screens/chat/cloud_machine")
@@ -621,6 +623,10 @@ local function Composer(): Node
 			end
 			return mine
 		end
+		local edit_notice = Rewind.edit_notice(session_id:get())
+		if edit_notice then
+			return edit_notice
+		end
 		local why = where.blocked:get()
 		if why then
 			return { tone = "warning", text = why }
@@ -823,36 +829,58 @@ local function Composer(): Node
 					shared.restore_cargo_of(id, carried)
 				end)
 			end
-			if machine.hold_reason() then
-				Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
-				return
-			end
-			if running:peek() then
-				deliver(nil)
-				return
-			end
-			local mid = store.new_id()
-			local catalog = store.catalog:peek()
-			local from_h = T.session_harness(catalog, store.session:peek())
-			local sw = T.switch_row(catalog, from_h, req.harness, mid)
-			T.send(function()
-				if store.messages:index_of("id", mid) == nil then
-					if sw and store.messages:len() > 0 then
-						local tail = store.messages:at(store.messages:len())
-						if (not tail or tail.role ~= "switch") and store.messages:index_of("id", sw.id) == nil then
-							store.messages:push(sw)
-						end
-					end
-					store.messages:push {
-						id = mid,
-						role = "user",
-						text = words,
-						attachments = Carried.shown(pack),
-						waiting = "sending",
-					}
+			local function restore_composer()
+				if shared.text:peek() == "" then
+					ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
 				end
-				deliver(mid)
-			end, mid)
+				shared.restore_cargo_of(id, carried)
+			end
+			local function dispatch_now()
+				if machine.hold_reason() then
+					Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
+					return
+				end
+				if running:peek() then
+					deliver(nil)
+					return
+				end
+				local mid = store.new_id()
+				local catalog = store.catalog:peek()
+				local from_h = T.session_harness(catalog, store.session:peek())
+				local sw = T.switch_row(catalog, from_h, req.harness, mid)
+				T.send(function()
+					if store.messages:index_of("id", mid) == nil then
+						if sw and store.messages:len() > 0 then
+							local tail = store.messages:at(store.messages:len())
+							if (not tail or tail.role ~= "switch") and store.messages:index_of("id", sw.id) == nil then
+								store.messages:push(sw)
+							end
+						end
+						store.messages:push {
+							id = mid,
+							role = "user",
+							text = words,
+							attachments = Carried.shown(pack),
+							waiting = "sending",
+						}
+					end
+					deliver(mid)
+				end, mid)
+			end
+			if Rewind.peek_pending_for(id) ~= nil then
+				if running:peek() then
+					own_notice:set { tone = "danger", text = ui.t("chat.rewind.stop_first"):get(), dismissable = true }
+					restore_composer()
+					return
+				end
+				Rewind.commit_pending_edit(id, dispatch_now, function(err: string)
+					own_notice:set { tone = "danger", text = err, dismissable = true }
+					restore_composer()
+				end)
+				return
+			end
+			Rewind.clear_undo_for(id)
+			dispatch_now()
 			return
 		end
 		local req: store.Request = {
@@ -1208,7 +1236,13 @@ local function Composer(): Node
 			send_with = function(): string
 				return prefs.send_with:get()
 			end,
-			on_escape = store.escape,
+			on_escape = function(): boolean
+				local id = session_id:peek()
+				if Rewind.handle_escape(id, running:peek(), Find.open()) then
+					return true
+				end
+				return store.escape()
+			end,
 			queue = shown_queue,
 			can_steer = function(): boolean
 				local s = open()
@@ -1319,9 +1353,19 @@ local function Composer(): Node
 			on_deny = asks.on_deny,
 			notice = notice,
 			on_dismiss_notice = function()
+				if own_notice:peek() == nil and Rewind.peek_pending_for(session_id:peek()) ~= nil then
+					Rewind.clear_pending_edit(session_id:peek())
+					return
+				end
 				own_notice:set(nil)
 			end,
-			on_notice_action = machine.wake,
+			on_notice_action = function()
+				if own_notice:peek() == nil and Rewind.peek_pending_for(session_id:peek()) ~= nil then
+					Rewind.clear_pending_edit(session_id:peek())
+					return
+				end
+				machine.wake()
+			end,
 			alerts = machine.alerts,
 			on_alert_action = machine.on_alert,
 			on_dismiss_alert = machine.dismiss,

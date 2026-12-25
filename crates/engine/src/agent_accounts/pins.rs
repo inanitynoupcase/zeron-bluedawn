@@ -231,6 +231,9 @@ impl crate::registry::RunEnvironment for PinRunEnvironment {
         if harness == HarnessId::ClaudeCode && let Some(slot) = self.0.claude_key() {
             return Some(slot.id);
         }
+        if harness == HarnessId::Antigravity {
+            return self.0.live_antigravity_key();
+        }
         MuseRunEnvironment(self.0.clone()).credential(harness, chat_id).await
     }
 

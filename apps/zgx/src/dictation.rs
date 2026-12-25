@@ -196,11 +196,13 @@ impl Service {
             .ok_or("Zeron's data folder isn't known")?;
         let id = match args["model"].as_str().filter(|id| !id.is_empty()) {
             Some(id) => {
-                zeron_voice::models()
-                    .into_iter()
-                    .find(|m| m.id == id)
-                    .ok_or("No such speech model")?
-                    .id
+                if let Some(m) = zeron_voice::models().into_iter().find(|m| m.id == id) {
+                    m.id
+                } else if let Some(cm) = zeron_voice::cloud_models().iter().find(|m| m.id == id) {
+                    cm.id.to_owned()
+                } else {
+                    return Err("No such speech model".into());
+                }
             }
             None => zeron_voice::manifest().id,
         };
@@ -217,7 +219,7 @@ impl Service {
             .models
             .as_ref()
             .ok_or("Zeron's data folder isn't known")?;
-        let list: Vec<Json> = zeron_voice::models()
+        let mut list: Vec<Json> = zeron_voice::models()
             .into_iter()
             .map(|m| {
                 json!({"id":m.id, "name":m.name, "size":m.size(), "languages":m.languages,
@@ -229,18 +231,48 @@ impl Service {
                     "slow":m.cpu_slow && cfg!(not(target_os = "macos"))})
             })
             .collect();
-        Ok(json!({ "models": list, "supported": zeron_voice::cpu_supported() }))
+        let key_status = zeron_voice::cloud_key_status();
+        let cloud_ready = key_status.configured;
+        for cm in zeron_voice::cloud_models() {
+            list.push(json!({
+                "id": cm.id,
+                "name": cm.name,
+                "size": 0,
+                "languages": cm.languages,
+                "installed": cloud_ready,
+                "present": false,
+                "memory": 0,
+                "marks": cm.marks,
+                "slow": false,
+                "cloud": true,
+            }));
+        }
+        Ok(json!({
+            "models": list,
+            "supported": zeron_voice::cpu_supported(),
+            "cloud_key": {
+                "configured": key_status.configured,
+                "source": key_status.source,
+                "hint": key_status.hint,
+                "saved": key_status.saved_in_file,
+            },
+        }))
     }
     fn start(&mut self, args: &Json) -> Result<Json, String> {
         let dir = self.dir(args)?;
-        if !zeron_voice::cpu_supported() {
+        let is_cloud = zeron_voice::cloud_model_for(&dir).is_some();
+        if !is_cloud && !zeron_voice::cpu_supported() {
             return Err(zeron_voice::CPU_UNSUPPORTED.into());
         }
         if self.dictating() {
             return Err("Dictation is busy; try again when it finishes".into());
         }
         if !zeron_voice::installed(&dir) {
-            return Err("no_model".into());
+            return Err(if is_cloud {
+                "Gemini API key not configured (set GEMINI_API_KEY or %LOCALAPPDATA%\\Zeron\\voice-gemini-key)".into()
+            } else {
+                "no_model".into()
+            });
         }
         let device = args["device"]
             .as_str()
@@ -274,6 +306,9 @@ impl Service {
     }
     fn download(&mut self, args: &Json) -> Result<Json, String> {
         let dir = self.dir(args)?;
+        if zeron_voice::cloud_model_for(&dir).is_some() {
+            return Err("Cloud speech models do not need to be downloaded".into());
+        }
         if !zeron_voice::cpu_supported() {
             return Err(zeron_voice::CPU_UNSUPPORTED.into());
         }
@@ -302,6 +337,9 @@ impl Service {
     }
     fn remove(&mut self, args: &Json) -> Result<(), String> {
         let dir = self.dir(args)?;
+        if zeron_voice::cloud_model_for(&dir).is_some() {
+            return Err("Cloud speech models cannot be removed".into());
+        }
         self.idle()?;
         zeron_voice::unload(&dir);
         if dir.exists() {
@@ -499,6 +537,15 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     return Ok(json_value(&json!(list)));
                 }
                 Some("status") => me.service.borrow().status()?,
+                Some("set_cloud_key") => {
+                    let key = args["key"].as_str().unwrap_or("");
+                    zeron_voice::save_cloud_api_key(key).map_err(|e| e.to_string())?;
+                    me.service.borrow().status()?
+                }
+                Some("clear_cloud_key") => {
+                    zeron_voice::clear_cloud_api_key().map_err(|e| e.to_string())?;
+                    me.service.borrow().status()?
+                }
                 Some("start") => me.service.borrow_mut().start(&args)?,
                 Some("download") => me.service.borrow_mut().download(&args)?,
                 Some("remove") => {
@@ -914,6 +961,25 @@ mod tests {
         };
         assert_eq!(s.start(&json!({})).unwrap_err(), refused);
         assert!(s.session.is_none());
+    }
+    #[test]
+    fn dictation_status_exposes_gemini_cloud_models_and_guards_download_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Service::new(Some(dir.path().to_owned()));
+        let status = s.status().unwrap();
+        let list = status["models"].as_array().unwrap();
+        assert_eq!(list[0]["id"], "parakeet-ultra-q8");
+        let cloud: Vec<_> = list.iter().filter(|m| m["cloud"] == true).collect();
+        assert_eq!(cloud.len(), 2);
+        assert_eq!(cloud[0]["id"], "gemini-3.1-flash-lite");
+        assert_eq!(cloud[0]["size"], 0);
+        assert_eq!(cloud[0]["memory"], 0);
+        assert_eq!(cloud[0]["marks"], json!(["provider-gemini"]));
+        assert_eq!(cloud[1]["id"], "gemini-3.5-flash-lite");
+        assert!(s.dir(&json!({"model": "gemini-3.1-flash-lite"})).is_ok());
+        assert!(s.dir(&json!({"model": "gemini-3.5-flash-lite"})).is_ok());
+        assert!(s.download(&json!({"model": "gemini-3.1-flash-lite"})).is_err());
+        assert!(s.remove(&json!({"model": "gemini-3.1-flash-lite"})).is_err());
     }
     fn fixture() -> (zgx_script::testing::TestApp, Rc<RefCell<Vec<String>>>) {
         let ops = Rc::new(RefCell::new(Vec::<String>::new()));

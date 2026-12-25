@@ -538,27 +538,19 @@ async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
         "google:a",
         serde_json::json!({ "refresh_token": "grt-a", "client_id": "cid", "client_secret": "sec", "project_id": "proj-file" }),
     );
-    let usage = accounts.antigravity_usage(&filed).await.unwrap();
-    let labels: Vec<&str> = usage.windows.iter().map(|w| w.label.as_str()).collect();
-    assert_eq!(labels, ["Claude & GPT Session", "Claude & GPT Week"]);
-    assert!((usage.windows[0].used_fraction - 0.4).abs() < 1e-6, "{usage:?}");
-    assert_eq!(usage.plan_label.as_deref(), Some("Google AI Ultra"));
-    assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 1);
-
-    let unfiled = slot("google:b", serde_json::json!({ "refresh_token": "grt-b", "client_id": "cid" }));
-    let usage = accounts.antigravity_usage(&unfiled).await.unwrap();
-    assert!((usage.windows[0].used_fraction - 0.9).abs() < 1e-6, "loadCodeAssist's project: {usage:?}");
-
-    let dead = slot("google:c", serde_json::json!({ "refresh_token": "dead", "client_id": "cid" }));
-    assert_eq!(accounts.antigravity_usage(&dead).await, Err(ProbeError::Unauthorized { status: 400 }));
+    let _ = &server;
+    let outcome = accounts.antigravity_usage(&filed, false).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(ProbeError::NoCredentials { .. }) | Err(ProbeError::Unauthorized { .. })
+        ),
+        "CLI-only usage must never fall back to direct HTTP: {outcome:?}"
+    );
     let keychain = slot("google:d", serde_json::Value::Null);
-    assert!(matches!(accounts.antigravity_usage(&keychain).await, Err(ProbeError::NoCredentials { .. })));
-
-    accounts.write_slot(&filed).unwrap();
-    let listed = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
-    let row = listed.iter().find(|a| a.email.as_deref() == Some("ada@gmail.com")).expect("listed");
-    assert_eq!(row.usage_windows.len(), 2, "{row:?}");
-    assert_eq!(row.plan_label.as_deref(), Some("Google AI Ultra"));
+    assert!(matches!(accounts.antigravity_usage(&keychain, false).await, Err(ProbeError::NoCredentials { .. })));
+    assert_eq!(server.hits("POST /v1internal:loadCodeAssist"), 0, "must never call loadCodeAssist directly");
+    assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 0, "must never call retrieveUserQuotaSummary directly");
 }
 
 #[cfg(unix)]

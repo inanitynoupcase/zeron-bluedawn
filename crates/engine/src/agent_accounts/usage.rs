@@ -9,58 +9,6 @@ pub(super) const NOUS_PORTAL: &str = "https://portal.nousresearch.com";
 const DEVIN_STATUS_RPC: &str = "exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const DEVIN_DEFAULT_API_SERVER: &str = "https://server.codeium.com";
 const DEVIN_CLI_VERSION: &str = "3000.11.3";
-pub(super) const ANTIGRAVITY_API: &str = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_PROD_API: &str = "https://cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_USER_AGENT: &str = "antigravity/acp/zeron";
-fn antigravity_client() -> serde_json::Value {
-    serde_json::json!({ "ideType": "ANTIGRAVITY", "pluginType": "GEMINI" })
-}
-
-fn antigravity_tier_base(configured_api: &str) -> &str {
-    let trimmed = configured_api.trim_end_matches('/');
-    if trimmed == ANTIGRAVITY_API {
-        ANTIGRAVITY_PROD_API
-    } else {
-        trimmed
-    }
-}
-
-fn antigravity_quota_base<'a>(configured_api: &'a str, assist: &serde_json::Value) -> &'a str {
-    let trimmed = configured_api.trim_end_matches('/');
-    if trimmed != ANTIGRAVITY_API && trimmed != ANTIGRAVITY_PROD_API {
-        return trimmed;
-    }
-    let uses_gcp_tos = assist
-        .get("paidTier")
-        .and_then(|t| t.get("usesGcpTos"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if uses_gcp_tos {
-        ANTIGRAVITY_PROD_API
-    } else {
-        ANTIGRAVITY_API
-    }
-}
-
-fn antigravity_project(assist: &serde_json::Value) -> Option<String> {
-    let project = assist.get("cloudaicompanionProject")?;
-    project
-        .as_str()
-        .or_else(|| project.get("id")?.as_str())
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-}
-
-fn with_tiers(quota: &mut serde_json::Value, assist: &serde_json::Value) {
-    if let Some(quota) = quota.as_object_mut() {
-        for tier in ["paidTier", "currentTier"] {
-            if let Some(value) = assist.get(tier) {
-                quota.insert(tier.into(), value.clone());
-            }
-        }
-    }
-}
-
 impl AgentAccounts {
     pub(super) async fn grok_usage(
         &self,
@@ -227,209 +175,97 @@ impl AgentAccounts {
         Ok(snapshot)
     }
 
-    pub(super) async fn antigravity_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
+    pub(super) async fn antigravity_usage(
+        &self,
+        slot: &Slot,
+        is_active: bool,
+    ) -> Result<UsageSnapshot, ProbeError> {
         let missing = ProbeError::NoCredentials {
             why: NoCredentials::Missing,
         };
         let token = &slot.credentials;
-        if let (Some(refresh_token), Some(client_id)) = (
-            str_field(token, "refresh_token"),
-            str_field(token, "client_id"),
-        ) {
-            let fresh_enough = antigravity_token_expiry(token)
-                .is_some_and(|exp| exp > Utc::now() + chrono::TimeDelta::minutes(2));
-            if fresh_enough
-                && let Some(existing) = str_field(token, "token")
-                    .or_else(|| str_field(token, "access_token"))
-                    .filter(|s| s != "expired")
-            {
-                match self.antigravity_usage_with_token(token, &existing).await {
-                    Ok(snapshot) => return Ok(snapshot),
-                    Err(ProbeError::Unauthorized { .. }) => {}
-                    Err(other) => return Err(other),
-                }
-            }
-            if !lock(&self.inner.inflight_refreshes).insert(slot.id.clone()) {
-                return Err(ProbeError::Network { timeout: false });
-            }
-            let _release = InflightGuard {
-                set: &self.inner.inflight_refreshes,
-                keys: vec![slot.id.clone()],
-            };
-            let client_secret = str_field(token, "client_secret").unwrap_or_default();
-            let refreshed = probe_json(
-                "antigravity",
-                "refresh",
-                self.inner.http.post(&self.inner.endpoints.google_token).form(&[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh_token.as_str()),
-                    ("client_id", client_id.as_str()),
-                    ("client_secret", client_secret.as_str()),
-                ]),
-            )
-            .await
-            .map_err(|error| match error {
-                ProbeError::Http { status: 400, .. } => ProbeError::Unauthorized { status: 400 },
-                other => other,
-            })?;
-            let access_token = str_field(&refreshed, "access_token")
-                .ok_or_else(|| schema_error("antigravity", &refreshed))?;
-            let expires_in = refreshed
-                .get("expires_in")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(3600);
-            let mut updated_creds = token.clone();
-            if let Some(obj) = updated_creds.as_object_mut() {
-                obj.insert("token".into(), serde_json::json!(access_token));
-                obj.insert(
-                    "expiry".into(),
-                    serde_json::json!(
-                        (Utc::now() + chrono::TimeDelta::seconds(expires_in))
-                            .format("%Y-%m-%dT%H:%M:%S")
-                            .to_string()
-                    ),
-                );
-                if let Some(rotated) = str_field(&refreshed, "refresh_token") {
-                    obj.insert("refresh_token".into(), serde_json::json!(rotated));
-                }
-            }
-            let mut updated = slot.clone();
-            updated.source_fingerprint = slot
-                .source_fingerprint
-                .clone()
-                .or_else(|| Some(antigravity_credential_fingerprint(&slot.credentials)));
-            updated.credentials = updated_creds.clone();
-            updated.saved_at = now_ms();
-            if let Err(err) = self.write_slot(&updated) {
-                tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity legacy slot write failed");
-            }
-            return self
-                .antigravity_usage_with_token(&updated_creds, &access_token)
-                .await;
-        }
-
-        if !is_unified_antigravity_token(token) {
+        if !is_unified_antigravity_token(token) && str_field(token, "refresh_token").is_none() {
             return Err(missing);
         }
-
-        let mut source = token.clone();
-        if let Some(home) = self.inner.config.antigravity_home.as_deref()
-            && let Some(disk) = read_json(&zeron_harness::acp::antigravity_oauth_token_file(home))
-            && antigravity_refresh_token(&disk) == antigravity_refresh_token(token)
-        {
-            let disk_exp = antigravity_token_expiry(&disk);
-            let slot_exp = antigravity_token_expiry(token);
-            if disk_exp > slot_exp || antigravity_access_token(&source).is_none() {
-                source = disk;
-            }
-        }
-        let usable = |doc: &serde_json::Value| {
-            antigravity_access_token(doc).is_some()
-                && antigravity_token_expiry(doc)
-                    .is_some_and(|exp| exp > Utc::now() + chrono::TimeDelta::minutes(2))
-        };
-        if self.inner.config.antigravity_keychain
-            && !usable(&source)
-            && let Some(kc) = read_antigravity_keychain_token().await
-            && is_unified_antigravity_token(&kc)
-            && antigravity_refresh_token(&kc) == antigravity_refresh_token(token)
-        {
-            let kc_exp = antigravity_token_expiry(&kc);
-            let src_exp = antigravity_token_expiry(&source);
-            if kc_exp > src_exp || antigravity_access_token(&source).is_none() {
-                source = kc;
-            }
-        }
-
-        if usable(&source)
-            && let Some(access_token) = antigravity_access_token(&source)
-        {
-            match self.antigravity_usage_with_token(&source, &access_token).await {
-                Ok(snapshot) => return Ok(snapshot),
-                Err(ProbeError::Unauthorized { .. }) => {
-                }
-                Err(other) => return Err(other),
-            }
-        }
-
-        if !lock(&self.inner.inflight_refreshes).insert(slot.id.clone()) {
-            return Err(ProbeError::Network { timeout: false });
-        }
-        let _release = InflightGuard {
-            set: &self.inner.inflight_refreshes,
-            keys: vec![slot.id.clone()],
-        };
         let Some(acp) = self
             .acp_harness(HarnessId::Antigravity)
             .filter(|h| h.uses_unified_antigravity_cli())
         else {
-            return Err(ProbeError::Unauthorized { status: 401 });
+            return Err(ProbeError::NoCredentials {
+                why: NoCredentials::Missing,
+            });
         };
-        let refreshed_doc = acp
-            .refresh_antigravity_oauth_token(&source)
-            .await
-            .map_err(|err| {
-                tracing::warn!(slot = %slot.id, error = %err, "Antigravity CLI token refresh failed");
-                match zeron_harness::CatalogFailure::classify(&err) {
-                    zeron_harness::CatalogFailureCode::AuthRequired => {
-                        ProbeError::Unauthorized { status: 401 }
-                    }
-                    zeron_harness::CatalogFailureCode::Timeout => {
-                        ProbeError::Network { timeout: true }
-                    }
-                    _ => ProbeError::Network { timeout: false },
-                }
-            })?;
-        let access_token = antigravity_access_token(&refreshed_doc)
-            .ok_or_else(|| schema_error("antigravity", &refreshed_doc))?;
-        let mut updated = slot.clone();
-        updated.source_fingerprint = slot
-            .source_fingerprint
-            .clone()
-            .or_else(|| Some(antigravity_credential_fingerprint(&slot.credentials)));
-        updated.credentials = refreshed_doc.clone();
-        updated.saved_at = now_ms();
-        if let Err(err) = self.write_slot(&updated) {
-            tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity slot write failed");
+        let oauth_doc = antigravity_oauth_token_from_slot(token).ok_or(missing)?;
+        let use_live_home = is_active
+            .then(|| self.inner.config.antigravity_home.as_deref())
+            .flatten()
+            .filter(|home| {
+                read_json(&zeron_harness::acp::antigravity_oauth_token_file(home))
+                    .is_some_and(|disk| {
+                        antigravity_refresh_token(&disk) == antigravity_refresh_token(&oauth_doc)
+                    })
+            });
+        let (usage_json, refreshed_doc) = match use_live_home {
+            Some(home) => acp.query_antigravity_usage(None, Some(home)).await,
+            None => acp.query_antigravity_usage(Some(&oauth_doc), None).await,
         }
-        self.antigravity_usage_with_token(&refreshed_doc, &access_token)
-            .await
-    }
+        .map_err(|err| {
+            let msg = err.to_string();
+            tracing::warn!(slot = %slot.id, error = %msg, "Antigravity CLI usage check failed");
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("eligibility check failed")
+                || lower.contains("not eligible")
+                || lower.contains("verify your account")
+            {
+                return ProbeError::NoCredentials {
+                    why: NoCredentials::Ineligible,
+                };
+            }
+            match zeron_harness::CatalogFailure::classify(&err) {
+                zeron_harness::CatalogFailureCode::AuthRequired => {
+                    ProbeError::Unauthorized { status: 401 }
+                }
+                zeron_harness::CatalogFailureCode::Timeout => {
+                    ProbeError::Network { timeout: true }
+                }
+                _ => {
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("401")
+                        || lower.contains("unauthorized")
+                        || lower.contains("not signed in")
+                        || lower.contains("sign in")
+                    {
+                        ProbeError::Unauthorized { status: 401 }
+                    } else if lower.contains("429") || lower.contains("rate limit") {
+                        ProbeError::RateLimited { retry_after_secs: None }
+                    } else {
+                        ProbeError::Network { timeout: false }
+                    }
+                }
+            }
+        })?;
 
-    async fn antigravity_usage_with_token(
-        &self,
-        token: &serde_json::Value,
-        access_token: &str,
-    ) -> Result<UsageSnapshot, ProbeError> {
-        let tier_api = antigravity_tier_base(&self.inner.endpoints.antigravity_api);
-        let assist = probe_json(
-            "antigravity",
-            "tier",
-            self.inner
-                .http
-                .post(format!("{tier_api}/v1internal:loadCodeAssist"))
-                .bearer_auth(access_token)
-                .header(reqwest::header::USER_AGENT, ANTIGRAVITY_USER_AGENT)
-                .json(&serde_json::json!({ "metadata": antigravity_client() })),
-        )
-        .await?;
-        let project = str_field(token, "project_id")
-            .or_else(|| antigravity_project(&assist))
-            .ok_or_else(|| schema_error("antigravity", &assist))?;
-        let quota_api = antigravity_quota_base(&self.inner.endpoints.antigravity_api, &assist);
-        let mut quota = probe_json(
-            "antigravity",
-            "usage",
-            self.inner
-                .http
-                .post(format!("{quota_api}/v1internal:retrieveUserQuotaSummary"))
-                .bearer_auth(access_token)
-                .header(reqwest::header::USER_AGENT, ANTIGRAVITY_USER_AGENT)
-                .json(&serde_json::json!({ "project": project })),
-        )
-        .await?;
-        with_tiers(&mut quota, &assist);
-        antigravity_usage_snapshot(&quota).ok_or_else(|| schema_error("antigravity", &quota))
+        if let Some(refreshed_doc) = refreshed_doc {
+            let mut merged = refreshed_doc;
+            if merged.get("id_token_email").is_none()
+                && let Some(email) = str_field(token, "id_token_email")
+            {
+                merged["id_token_email"] = serde_json::json!(email);
+            }
+            if merged != *token {
+                let mut updated = slot.clone();
+                updated.source_fingerprint = slot
+                    .source_fingerprint
+                    .clone()
+                    .or_else(|| Some(antigravity_credential_fingerprint(&slot.credentials)));
+                updated.credentials = merged;
+                updated.saved_at = now_ms();
+                if let Err(err) = self.write_slot(&updated) {
+                    tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity slot write failed");
+                }
+            }
+        }
+        antigravity_usage_snapshot(&usage_json).ok_or_else(|| schema_error("antigravity", &usage_json))
     }
 
     pub(super) async fn keyed_usage(
@@ -809,27 +645,6 @@ fn day_start(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod antigravity_tests {
     use super::*;
-
-    #[test]
-    fn antigravity_endpoints_follow_uses_gcp_tos_and_keep_custom_overrides() {
-        assert_eq!(antigravity_tier_base(ANTIGRAVITY_API), ANTIGRAVITY_PROD_API);
-        assert_eq!(
-            antigravity_tier_base("http://127.0.0.1:8080/"),
-            "http://127.0.0.1:8080"
-        );
-
-        let gcp_tos = serde_json::json!({ "paidTier": { "usesGcpTos": true } });
-        let consumer = serde_json::json!({ "paidTier": { "usesGcpTos": false } });
-        let empty = serde_json::json!({});
-
-        assert_eq!(antigravity_quota_base(ANTIGRAVITY_API, &gcp_tos), ANTIGRAVITY_PROD_API);
-        assert_eq!(antigravity_quota_base(ANTIGRAVITY_API, &consumer), ANTIGRAVITY_API);
-        assert_eq!(antigravity_quota_base(ANTIGRAVITY_API, &empty), ANTIGRAVITY_API);
-        assert_eq!(
-            antigravity_quota_base("http://127.0.0.1:8080/", &gcp_tos),
-            "http://127.0.0.1:8080"
-        );
-    }
 
     #[test]
     fn antigravity_file_login_keys_by_lowercase_email_when_known() {

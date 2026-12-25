@@ -22,10 +22,20 @@ search.index(M.ID, ui.t("settings.voice.title"), ui.t("settings.voice.terms"), {
 	{ key = "microphone", title = ui.t("settings.voice.microphone") },
 	{ key = "shortcut", title = ui.t("settings.voice.shortcut.label") },
 	{ key = "model", title = ui.t("settings.voice.model.title") },
+	{ key = "cloud_key", title = ui.t("settings.voice.cloud_key.label") },
 })
 
 local models = ui.state("settings_voice_models", {} :: { any })
 local supported = ui.state("settings_voice_supported", true)
+local cloud_key = ui.state("settings_voice_cloud_key", { configured = false, source = "none", hint = nil, saved = false } :: any)
+local key_draft = ui.state("settings_voice_key_draft", "")
+local saving_key = ui.state("settings_voice_saving_key", false)
+local has_cloud = ui.computed(function(): boolean
+	for _, m in models:get() do
+		if m.cloud then return true end
+	end
+	return false
+end)
 local function chosen(): any?
 	local list, want = models:get(), prefs.dictation_model:get()
 	for _, m in list do
@@ -44,13 +54,18 @@ end)
 local inputs = ui.state("settings_voice_inputs", {} :: { any })
 local on = ui.state("settings_voice_on", false)
 
+local function apply_status(s: any)
+	if type(s) ~= "table" then return end
+	ui.batch(function()
+		models:set(s.models or {})
+		supported:set(s.supported ~= false)
+		if type(s.cloud_key) == "table" then
+			cloud_key:set(s.cloud_key)
+		end
+	end)
+end
 local function refresh()
-	host.call("dictation.call", { op = "status" }):after(function(s: any)
-		ui.batch(function()
-			models:set(s.models or {})
-			supported:set(s.supported ~= false)
-		end)
-	end, function() end)
+	host.call("dictation.call", { op = "status" }):after(apply_status, function() end)
 	host.call("dictation.call", { op = "inputs" }):after(function(list: any)
 		inputs:set(list)
 	end, function() end)
@@ -140,6 +155,8 @@ local function flip(want: boolean)
 		end
 	elseif usable:peek() or not want then
 		prefs.dictation:set(want)
+	elseif m and m.cloud then
+		refused({ message = ui.t("settings.voice.model.cloud_no_key"):get() })
 	elseif m then
 		download(m.id, true)
 	end
@@ -189,6 +206,11 @@ local function microphones(): { any }
 end
 
 local function about(m: any): string
+	if m.cloud then
+		return if m.installed
+			then ui.t("settings.voice.model.about_cloud", { n = #(m.languages or {}) }):get()
+			else ui.t("settings.voice.model.cloud_no_key"):get()
+	end
 	if not supported:get() then
 		return ui.t("settings.voice.model.unsupported"):get()
 	end
@@ -214,7 +236,7 @@ local function model_action(m: () -> any?): Node
 		ui.show(getting, ds.Button { ui.t("common.cancel"), tone = "secondary", size = "sm", on_click = cancel_download }),
 		ui.show(function(): boolean
 			local now = m()
-			return now ~= nil and not getting() and not now.installed and supported:get()
+			return now ~= nil and not now.cloud and not getting() and not now.installed and supported:get()
 		end, ds.Button {
 			ui.t("settings.voice.model.download"), tone = "secondary", size = "sm",
 			disabled = function(): boolean return fetching:get() ~= "" end,
@@ -222,7 +244,7 @@ local function model_action(m: () -> any?): Node
 		}),
 		ui.show(function(): boolean
 			local now = m()
-			return now ~= nil and not getting() and (now.installed or now.present == true)
+			return now ~= nil and not now.cloud and not getting() and (now.installed or now.present == true)
 		end, ds.Button {
 			ui.t("settings.voice.model.remove"), tone = "secondary", size = "sm",
 			on_click = function() remove(m().id) end,
@@ -256,10 +278,118 @@ local keep_choices = {
 }
 local cleans = ui.computed(function(): boolean
 	local m = chosen()
-	return m ~= nil and m.installed and m.clean == true
+	return m ~= nil and m.installed and not m.cloud and m.clean == true
 end)
+local keep_visible = ui.computed(function(): boolean
+	local m = chosen()
+	return m ~= nil and m.installed and not m.cloud
+end)
+local function save_key()
+	local raw = string.match(key_draft:peek(), "^%s*(.-)%s*$") or ""
+	if raw == "" or saving_key:peek() then
+		return
+	end
+	saving_key:set(true)
+	host.call("dictation.call", { op = "set_cloud_key", key = raw }):after(function(s: any)
+		ui.batch(function()
+			saving_key:set(false)
+			key_draft:set("")
+			apply_status(s)
+		end)
+		toast.show { title = ui.t("settings.voice.cloud_key.saved_toast"):get() }
+	end, function(err: any)
+		saving_key:set(false)
+		refused(err)
+	end)
+end
+local function clear_key()
+	if saving_key:peek() then
+		return
+	end
+	saving_key:set(true)
+	host.call("dictation.call", { op = "clear_cloud_key" }):after(function(s: any)
+		ui.batch(function()
+			saving_key:set(false)
+			apply_status(s)
+			local was = chosen()
+			if was and was.cloud and not was.installed then
+				local other: any = nil
+				for _, m in (if type(s) == "table" then s.models or {} else models:peek()) do
+					if m.installed then other = m; break end
+				end
+				if other then
+					prefs.dictation_model:set(other.id)
+				else
+					prefs.dictation:set(false)
+				end
+			end
+		end)
+		toast.show { title = ui.t("settings.voice.cloud_key.cleared_toast"):get() }
+	end, function(err: any)
+		saving_key:set(false)
+		refused(err)
+	end)
+end
+local function cloud_key_row(): Node
+	return ui.show(has_cloud, ds.Settings.Group {
+		search.anchor("cloud_key", ds.Settings.Row {
+			label = ui.t("settings.voice.cloud_key.label"),
+			badge = ui.show(function(): boolean
+				return cloud_key:get().configured == true
+			end, ds.Badge { ui.t("settings.voice.cloud_key.configured"), size = "sm" }),
+			description = function(): string
+				local k = cloud_key:get()
+				if k.configured and k.source == "file" then
+					return ui.t("settings.voice.cloud_key.description_file", { hint = k.hint or "••••" }):get()
+				elseif k.configured and k.source == "env" then
+					return ui.t("settings.voice.cloud_key.description_env", { hint = k.hint or "••••" }):get()
+				end
+				return ui.t("settings.voice.cloud_key.description_empty"):get()
+			end,
+			control = ui.row {
+				gap = "$space.2",
+				items = "center",
+				ds.TextField {
+					value = key_draft,
+					label = ui.t("settings.voice.cloud_key.label"),
+					password = true,
+					size = "sm",
+					w = 220,
+					placeholder = function(): string
+						return if cloud_key:get().configured
+							then ui.t("settings.voice.cloud_key.placeholder_replace"):get()
+							else ui.t("settings.voice.cloud_key.placeholder"):get()
+					end,
+					on_commit = function()
+						save_key()
+					end,
+				},
+				ds.Button {
+					ui.t("common.save"),
+					tone = "secondary",
+					size = "sm",
+					disabled = function(): boolean
+						return saving_key:get() or string.match(key_draft:get(), "^%s*$") ~= nil
+					end,
+					on_click = save_key,
+				},
+				ui.show(function(): boolean
+					return cloud_key:get().saved == true
+				end, ds.Button {
+					ui.t("common.clear"),
+					tone = "secondary",
+					size = "sm",
+					disabled = function(): boolean
+						return saving_key:get()
+					end,
+					on_click = clear_key,
+				}),
+			},
+		}),
+	})
+end
 local function keep_row(): Node
-	return ui.show(installed, ds.Settings.Group {
+	return ui.show(keep_visible, ds.Settings.Group {
 		ui.show(cleans, ds.Settings.Row {
 			label = ui.t("settings.voice.clean.label"),
 			description = ui.t("settings.voice.clean.description"),
@@ -287,6 +417,7 @@ local function keep_row(): Node
 end
 
 local ROUND = { moondream = true }
+local TINT = { ["provider-gemini"] = "$palette.blue.600" }
 local function marks(list: { string }, size: number): Node
 	local overlap = math.floor(size * 0.3)
 	local cut = { x = size - overlap + size / 2, r = size / 2 + 1.5 }
@@ -304,7 +435,9 @@ local function marks(list: { string }, size: number): Node
 			bg = if whole then nil else "$zeron.mark.bg",
 			border = if whole then nil else 1,
 			border_color = if whole then nil else "$zeron.mark.border",
-			ds.Mark { name = name, size = if whole then size else size * 0.62, bare = true },
+			if TINT[name]
+				then ui.svg { src = `assets/icons/{name}.svg`, tint = TINT[name], w = size * 0.62, h = size * 0.62, shrink = 0 }
+				else ds.Mark { name = name, size = if whole then size else size * 0.62, bare = true },
 		}
 		if i < #list then
 			people.cut_into(held, size, cut)
@@ -354,6 +487,7 @@ local function model_rows(): Node
 				},
 			}
 		end, { key = function(m: any): string return m.id end }),
+		cloud_key_row(),
 		keep_row(),
 	})
 end
@@ -368,7 +502,12 @@ function M.view(): Node
 				row("dictation", {
 					label = ui.t("settings.voice.dictation.label"),
 					description = function(): string
-						if not supported:get() then
+						local m = chosen()
+						if m and m.cloud then
+							return if m.installed
+								then ui.t("settings.voice.dictation.description"):get()
+								else ui.t("settings.voice.model.cloud_no_key"):get()
+						elseif not supported:get() then
 							return ui.t("settings.voice.model.unsupported"):get()
 						elseif not usable:get() then
 							return ui.t("settings.voice.dictation.needs_download", { total = weight(size:get()) }):get()

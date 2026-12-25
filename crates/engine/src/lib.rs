@@ -58,6 +58,7 @@ pub mod keep_running;
 pub mod heap;
 pub mod managed;
 pub mod mcp_servers;
+pub(crate) mod peer_roots;
 mod hosted_models;
 mod model_catalogs;
 pub mod model_publish;
@@ -68,6 +69,7 @@ pub mod project_actions;
 pub mod registry;
 pub mod remote_terminals;
 pub mod repos;
+pub mod rewind;
 pub mod rpc;
 pub mod run_journal;
 pub mod runner;
@@ -332,6 +334,13 @@ impl EngineCore {
             sessions.set_cli_shim_ready(false);
         }
         sessions.set_doc_host(doc_host.clone());
+        let rewind = rewind::RewindStore::new(data_dir.to_path_buf());
+        let recovered_rewinds = rewind.recover_on_boot();
+        if recovered_rewinds > 0 {
+            tracing::info!(recovered_rewinds, "interrupted rewind ops recovered on boot");
+        }
+        sessions.set_rewind(rewind.clone());
+        doc_host.set_rewind(rewind);
         if !holds_work {
             match sessions.recover_stale() {
                 Ok(0) => {}

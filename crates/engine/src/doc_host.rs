@@ -281,6 +281,7 @@ struct DocHostInner {
     dispatching: Arc<AtomicUsize>,
     workspace: OnceLock<WorkspaceHost>,
     repos: OnceLock<crate::repos::Repos>,
+    rewind: OnceLock<crate::rewind::RewindStore>,
     project_action_runtime: OnceLock<(ProjectActionsStore, Terminals)>,
     shutdown: CancellationToken,
     edge_disconnected: AtomicBool,
@@ -1685,6 +1686,7 @@ impl DocHost {
                 dispatching: Arc::new(AtomicUsize::new(0)),
                 workspace: OnceLock::new(),
                 repos: OnceLock::new(),
+                rewind: OnceLock::new(),
                 project_action_runtime: OnceLock::new(),
                 shutdown: CancellationToken::new(),
                 edge_disconnected: AtomicBool::new(false),
@@ -1982,6 +1984,10 @@ impl DocHost {
 
     pub fn set_repos(&self, repos: crate::repos::Repos) {
         let _ = self.inner.repos.set(repos);
+    }
+
+    pub fn set_rewind(&self, store: crate::rewind::RewindStore) {
+        let _ = self.inner.rewind.set(store);
     }
 
     pub fn set_project_action_runtime(
@@ -3474,30 +3480,47 @@ impl DocHost {
         let snapshot = rebuilt.doc.export_snapshot().map_err(|e| e.to_string())?;
         let frontier = rebuilt.doc.doc().oplog_vv().encode();
         let bearer = edge.bearer().await.map_err(|e| e.to_string())?;
-        let url = format!(
-            "{}/chat2/{}/checkpoint?seqCovered=0",
-            edge.url.trim_end_matches('/'),
-            chat_id
-        );
+        let frontier_b64 = base64::engine::general_purpose::STANDARD.encode(&frontier);
         let _permit = zeron_sync::budget::shared()
             .http(zeron_sync::budget::Priority::Background)
             .await
             .map_err(|e| e.to_string())?;
-        let res = self
-            .inner
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .header(
-                "x-chat2-frontier",
-                base64::engine::general_purpose::STANDARD.encode(&frontier),
-            )
-            .body(snapshot.clone())
-            .send()
-            .await
-            .map_err(|e| format!("seed checkpoint POST: {}", describe_http_error(e)))?;
+        let post_once = |extra_query: &str| {
+            let url = format!(
+                "{}/chat2/{}/checkpoint?seqCovered=0{extra_query}",
+                edge.url.trim_end_matches('/'),
+                chat_id
+            );
+            let req = self
+                .inner
+                .http
+                .post(url)
+                .bearer_auth(&bearer)
+                .header("x-chat2-frontier", &frontier_b64)
+                .body(snapshot.clone());
+            async move {
+                req.send()
+                    .await
+                    .map_err(|e| format!("seed checkpoint POST: {}", describe_http_error(e)))
+            }
+        };
+        let mut res = post_once("").await?;
+        if res.status() == reqwest::StatusCode::CONFLICT {
+            tracing::info!(
+                chat = %chat_id,
+                "chat2 seed checkpoint returned 409; retrying atFloor=1 to replace interrupted seed"
+            );
+            res = post_once("&atFloor=1").await?;
+        }
         if !res.status().is_success() {
-            return Err(format!("seed checkpoint HTTP {}", res.status()));
+            let status = res.status();
+            let detail = res.text().await.unwrap_or_default();
+            let snippet: String = detail.trim().chars().take(200).collect();
+            return if snippet.is_empty() {
+                Err(format!("seed checkpoint HTTP {status}"))
+            } else {
+                Err(format!("seed checkpoint HTTP {status}: {snippet}"))
+            };
         }
         {
             let handles = lock(&self.inner.handles);
@@ -5690,7 +5713,7 @@ impl DocHost {
         let current_turn_id = messages.last().map(|m| m.id.clone());
         let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
         let is_processed = |id: &str| self.inner.store.is_processed(id).unwrap_or(false);
-        let disposition = evaluate_command(
+        let mut disposition = evaluate_command(
             &entry,
             &EvaluationContext {
                 is_processed: &is_processed,
@@ -5700,6 +5723,21 @@ impl DocHost {
                 turn_is_past: &turn_is_past,
             },
         );
+        if matches!(disposition, CommandDisposition::Execute)
+            && matches!(
+                entry.payload,
+                SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+            )
+            && self.inner.rewind.get().is_some_and(|store| {
+                store.is_command_superseded(
+                    chat_id,
+                    entry.based_on.as_ref().and_then(|b| b.turn_id.as_deref()),
+                    entry.issued_at,
+                )
+            })
+        {
+            disposition = CommandDisposition::Superseded;
+        }
         if matches!(disposition, CommandDisposition::Skip) {
             return Ok("duplicate");
         }
@@ -6293,7 +6331,7 @@ impl DocHost {
             let messages = handle.doc.read_entries_shared().unwrap_or_default();
             let current_turn_id = messages.last().map(|m| m.id.clone());
             let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
-            let disposition = evaluate_command(
+            let mut disposition = evaluate_command(
                 &entry,
                 &EvaluationContext {
                     is_processed: &is_processed,
@@ -6303,6 +6341,21 @@ impl DocHost {
                     turn_is_past: &turn_is_past,
                 },
             );
+            if matches!(disposition, CommandDisposition::Execute)
+                && matches!(
+                    entry.payload,
+                    SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+                )
+                && self.inner.rewind.get().is_some_and(|store| {
+                    store.is_command_superseded(
+                        &handle.chat_id,
+                        entry.based_on.as_ref().and_then(|b| b.turn_id.as_deref()),
+                        entry.issued_at,
+                    )
+                })
+            {
+                disposition = CommandDisposition::Superseded;
+            }
             if matches!(disposition, CommandDisposition::Execute) {
                 let missing = self.missing_attachments(&entry);
                 if !missing.is_empty() {
@@ -7209,6 +7262,439 @@ impl DocHost {
             lock(&handle.chat2).take();
         }
     }
+
+    pub fn get_rewind_state(
+        &self,
+        request: zeron_proto::GetRewindStateRequest,
+    ) -> Result<zeron_proto::GetRewindStateResponse, EngineError> {
+        let store = self
+            .inner
+            .rewind
+            .get()
+            .ok_or_else(|| EngineError::Other("rewind store unavailable".into()))?;
+        let handle = self.open(&request.chat_id)?;
+        let ids = handle.doc.raw_message_ids();
+        Ok(store.state(&request.chat_id, ids.last().map(String::as_str)))
+    }
+
+    pub fn preview_rewind(
+        &self,
+        request: zeron_proto::PreviewRewindRequest,
+    ) -> Result<zeron_proto::PreviewRewindResponse, EngineError> {
+        let store = self
+            .inner
+            .rewind
+            .get()
+            .ok_or_else(|| EngineError::Other("rewind store unavailable".into()))?;
+        let handle = self.open(&request.chat_id)?;
+        let entries = handle.doc.read_entries()?;
+        let raw_ids = handle.doc.raw_message_ids();
+        let Some(head_id) = raw_ids.last().cloned() else {
+            return Err(EngineError::Other("chat has no messages to rewind".into()));
+        };
+        let Some(raw_pos) = raw_ids.iter().position(|id| id == &request.target_entry_id) else {
+            return Err(EngineError::Other("target message not found".into()));
+        };
+        let target_turn_entry_id = entries
+            .iter()
+            .find(|e| e.id == request.target_entry_id)
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| request.target_entry_id.clone());
+        let cut_ids: Vec<String> = raw_ids[raw_pos..].to_vec();
+        let mut prompt_text = String::new();
+        let mut attachment_paths = Vec::new();
+        if let Some(target_entry) = entries.iter().find(|e| e.id == target_turn_entry_id) {
+            for part in &target_entry.parts {
+                match part {
+                    zeron_doc::MessagePart::Text { text, .. } => {
+                        if !prompt_text.is_empty() {
+                            prompt_text.push('\n');
+                        }
+                        prompt_text.push_str(text);
+                    }
+                    zeron_doc::MessagePart::Image { path, .. } => {
+                        attachment_paths.push(path.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let fallback_root = self
+            .workspace()
+            .and_then(|ws| ws.chat(&request.chat_id).ok().flatten())
+            .and_then(|c| c.cwd)
+            .map(std::path::PathBuf::from);
+        let (root, plans, coverage, overlap_warning) =
+            store.plan_rewind(&request.chat_id, &cut_ids, fallback_root.as_deref());
+        let gate = store.load_gate(&request.chat_id);
+        let preview_token = store.store_preview(crate::rewind::CachedPreview {
+            chat_id: request.chat_id.clone(),
+            target_entry_id: request.target_entry_id.clone(),
+            target_turn_entry_id: target_turn_entry_id.clone(),
+            expected_head_entry_id: head_id.clone(),
+            rewind_epoch: gate.rewind_epoch,
+            root,
+            files: plans.clone(),
+            coverage,
+            created_at: std::time::Instant::now(),
+        });
+        Ok(zeron_proto::PreviewRewindResponse {
+            chat_id: request.chat_id,
+            target_entry_id: request.target_entry_id,
+            target_turn_entry_id,
+            expected_head_entry_id: head_id,
+            rewind_epoch: gate.rewind_epoch,
+            preview_token,
+            removed_count: cut_ids.len() as u32,
+            prompt_text,
+            attachment_paths,
+            coverage,
+            overlap_warning,
+            files: plans.into_iter().map(|p| p.candidate).collect(),
+        })
+    }
+
+    pub async fn apply_rewind(
+        &self,
+        request: zeron_proto::ApplyRewindRequest,
+    ) -> Result<zeron_proto::ApplyRewindResponse, EngineError> {
+        use base64::Engine as _;
+        let store = self
+            .inner
+            .rewind
+            .get()
+            .cloned()
+            .ok_or_else(|| EngineError::Other("rewind store unavailable".into()))?;
+        let sessions = self
+            .sessions()
+            .ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
+        let handle = self.open(&request.chat_id)?;
+        // Strict lock order: command_drain_lock BEFORE drain_lock.
+        let _cmd_guard = handle.command_drain_lock.lock().await;
+        let _drain_guard = handle.drain_lock.lock().await;
+
+        handle.queue_frozen_by_recovery.store(false, Ordering::Release);
+        handle.queue_paused.store(true, Ordering::Release);
+        struct UnpauseOnDrop<'a> {
+            flag: &'a AtomicBool,
+            active: bool,
+        }
+        impl Drop for UnpauseOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.flag.store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut unpause_guard = UnpauseOnDrop {
+            flag: &handle.queue_paused,
+            active: true,
+        };
+        self.cancel_held_sends(&handle);
+
+        let delegated = sessions.stop_delegated(&handle.chat_id);
+        for child in &delegated {
+            crate::delegation::interrupt(self, child);
+        }
+        let _ = sessions.terminate(&handle.chat_id).await?;
+        if sessions.has_run(&handle.chat_id) || sessions.revival_pending(&handle.chat_id) {
+            return Err(EngineError::Other(
+                "active turn did not stop before rewind; retry in a moment".into(),
+            ));
+        }
+
+        let gate_before = store.load_gate(&request.chat_id);
+        if gate_before.rewind_epoch != request.expected_rewind_epoch {
+            return Err(EngineError::Other("chat was rewound elsewhere; refresh preview".into()));
+        }
+        let raw_ids = handle.doc.raw_message_ids();
+        let Some(head_id) = raw_ids.last().cloned() else {
+            return Err(EngineError::Other("chat has no messages".into()));
+        };
+        if head_id != request.expected_head_entry_id {
+            return Err(EngineError::Other("new messages arrived; refresh rewind preview".into()));
+        }
+        let Some(preview) = store.take_preview(&request.preview_token) else {
+            return Err(EngineError::Other("rewind preview expired; open preview again".into()));
+        };
+        if preview.chat_id != request.chat_id
+            || preview.target_entry_id != request.target_entry_id
+            || preview.expected_head_entry_id != request.expected_head_entry_id
+            || preview.rewind_epoch != request.expected_rewind_epoch
+        {
+            return Err(EngineError::Other("rewind preview mismatch".into()));
+        }
+        let Some(raw_pos) = raw_ids.iter().position(|id| id == &preview.target_turn_entry_id) else {
+            return Err(EngineError::Other("target message no longer present".into()));
+        };
+        let cut_ids: Vec<String> = raw_ids[raw_pos..].to_vec();
+        let marker_id = format!("rewind-{}", request.op_id);
+
+        let mut prev_sessions: Vec<String> = handle
+            .doc
+            .provider_sessions()
+            .into_values()
+            .map(|m| m.session_id)
+            .collect();
+        prev_sessions.extend(sessions.evict_session_refs(&request.chat_id));
+        prev_sessions.sort();
+        prev_sessions.dedup();
+
+        let selected_set: std::collections::BTreeSet<&str> =
+            request.revert_paths.iter().map(String::as_str).collect();
+        let selected_plans: Vec<crate::rewind::manifest::PlannedFile> = preview
+            .files
+            .iter()
+            .filter(|p| selected_set.contains(p.candidate.path.as_str()))
+            .cloned()
+            .collect();
+        let kept_paths: Vec<String> = preview
+            .files
+            .iter()
+            .filter(|p| !selected_set.contains(p.candidate.path.as_str()))
+            .map(|p| p.candidate.path.clone())
+            .collect();
+
+        let snapshot_b64 = handle
+            .doc
+            .export_snapshot()
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+            .unwrap_or_default();
+        let chat_dir = store.chat_dir(&request.chat_id);
+        let mut journal = crate::rewind::journal::RewindJournal {
+            op_id: request.op_id.clone(),
+            chat_id: request.chat_id.clone(),
+            root: preview.root.to_string_lossy().into_owned(),
+            phase: crate::rewind::journal::Phase::Prepared,
+            target_entry_id: preview.target_turn_entry_id.clone(),
+            marker_entry_id: marker_id.clone(),
+            rewind_epoch: gate_before.rewind_epoch.saturating_add(1),
+            cut_entries: Vec::new(),
+            doc_snapshot_b64: snapshot_b64,
+            prev_sessions: prev_sessions.clone(),
+            file_records: Vec::new(),
+            created_at_ms: now_ms(),
+        };
+        journal
+            .save(&chat_dir)
+            .map_err(|e| EngineError::Other(format!("rewind journal write failed: {e}")))?;
+
+        let initial_note = crate::rewind::gate::format_workspace_note(
+            &[],
+            &kept_paths,
+            &[],
+            preview.coverage,
+        );
+        let mut gate = gate_before;
+        gate.record_rewind(
+            prev_sessions,
+            cut_ids.clone(),
+            request.op_id.clone(),
+            marker_id.clone(),
+            cut_ids.len() as u32,
+            initial_note,
+            now_ms(),
+        );
+        store
+            .save_gate(&request.chat_id, &gate)
+            .map_err(|e| EngineError::Other(format!("rewind gate write failed: {e}")))?;
+        journal.phase = crate::rewind::journal::Phase::GateWritten;
+        let _ = journal.save(&chat_dir);
+
+        let restore_outcome = if !selected_plans.is_empty() && !preview.root.as_os_str().is_empty() {
+            let dir_clone = chat_dir.clone();
+            let op_clone = request.op_id.clone();
+            let root_clone = preview.root.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::rewind::restore::apply_file_restores(
+                    &dir_clone,
+                    &op_clone,
+                    &root_clone,
+                    &selected_plans,
+                )
+            })
+            .await
+            .map_err(|e| EngineError::Other(format!("file restore worker failed: {e}")))?
+        } else {
+            crate::rewind::restore::RestoreOutcome {
+                restored: Vec::new(),
+                skipped: Vec::new(),
+                undo_records: Vec::new(),
+            }
+        };
+
+        let skipped_pairs: Vec<(String, String)> = restore_outcome
+            .skipped
+            .iter()
+            .map(|s| (s.path.clone(), s.reason.clone()))
+            .collect();
+        let final_note = crate::rewind::gate::format_workspace_note(
+            &restore_outcome.restored,
+            &kept_paths,
+            &skipped_pairs,
+            preview.coverage,
+        );
+        gate.workspace_note = Some(final_note.clone());
+        let _ = store.save_gate(&request.chat_id, &gate);
+        journal.file_records = restore_outcome.undo_records;
+        journal.phase = crate::rewind::journal::Phase::FilesApplied;
+        let _ = journal.save(&chat_dir);
+
+        let marker = zeron_doc::SessionMessageEntry {
+            id: marker_id.clone(),
+            role: zeron_doc::MessageRole::System,
+            parts: vec![zeron_doc::MessagePart::Text {
+                id: format!("{marker_id}-t"),
+                text: final_note,
+            }],
+            created_at: now_ms(),
+            device_id: self.inner.config.device_id.clone(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let cut_entries = handle
+            .doc
+            .rewind_truncate_from_id(&preview.target_turn_entry_id, &marker)
+            .map_err(|e| EngineError::Other(format!("transcript rewind failed: {e}")))?;
+
+        let cut_set: std::collections::HashSet<&str> =
+            cut_ids.iter().map(String::as_str).collect();
+        if let Ok(commands) = handle.doc.read_commands() {
+            for cmd in commands {
+                let msg_id = match &cmd.payload {
+                    SessionCommandPayload::Run { message_id, .. } => Some(message_id.as_str()),
+                    SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+                    _ => None,
+                };
+                if msg_id.is_some_and(|id| cut_set.contains(id))
+                    && cmd.status != SessionCommandStatus::Cancelled
+                {
+                    self.resolve_command(
+                        &handle,
+                        &cmd.id,
+                        SessionCommandStatus::Cancelled,
+                        Some("rewound"),
+                    );
+                } else if cmd.status == SessionCommandStatus::Pending
+                    && matches!(
+                        cmd.payload,
+                        SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+                    )
+                    && gate.is_command_superseded(
+                        cmd.based_on.as_ref().and_then(|b| b.turn_id.as_deref()),
+                        cmd.issued_at,
+                    )
+                {
+                    self.resolve_command(
+                        &handle,
+                        &cmd.id,
+                        SessionCommandStatus::Superseded,
+                        Some("rewound"),
+                    );
+                }
+            }
+        }
+
+        store.truncate_turns_after_rewind(&request.chat_id, &cut_ids);
+        journal.cut_entries = cut_entries;
+        journal.phase = crate::rewind::journal::Phase::Committed;
+        let _ = journal.save(&chat_dir);
+
+        unpause_guard.active = false;
+        handle.queue_paused.store(false, Ordering::Release);
+        handle.publish_messages();
+        self.save_snapshot(&handle);
+        Ok(zeron_proto::ApplyRewindResponse {
+            op_id: request.op_id,
+            chat_id: request.chat_id,
+            marker_entry_id: marker_id,
+            rewind_epoch: gate.rewind_epoch,
+            removed_count: cut_ids.len() as u32,
+            restored_paths: restore_outcome.restored,
+            kept_paths,
+            skipped_paths: restore_outcome.skipped,
+            can_undo: true,
+        })
+    }
+
+    pub async fn undo_rewind(
+        &self,
+        request: zeron_proto::UndoRewindRequest,
+    ) -> Result<zeron_proto::UndoRewindResponse, EngineError> {
+        let store = self
+            .inner
+            .rewind
+            .get()
+            .cloned()
+            .ok_or_else(|| EngineError::Other("rewind store unavailable".into()))?;
+        let sessions = self
+            .sessions()
+            .ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
+        let handle = self.open(&request.chat_id)?;
+        let _cmd_guard = handle.command_drain_lock.lock().await;
+        let _drain_guard = handle.drain_lock.lock().await;
+
+        if sessions.has_run(&handle.chat_id) || sessions.revival_pending(&handle.chat_id) {
+            return Err(EngineError::Other(
+                "cannot undo while a turn is running".into(),
+            ));
+        }
+        let mut gate = store.load_gate(&request.chat_id);
+        if gate.active_undo_op_id.as_deref() != Some(request.op_id.as_str()) {
+            return Err(EngineError::Other("undo is no longer available for this rewind".into()));
+        }
+        let chat_dir = store.chat_dir(&request.chat_id);
+        let mut journal = crate::rewind::journal::RewindJournal::load(&chat_dir, &request.op_id)
+            .ok_or_else(|| EngineError::Other("rewind undo journal missing".into()))?;
+        if journal.phase != crate::rewind::journal::Phase::Committed {
+            return Err(EngineError::Other("rewind operation is not committed".into()));
+        }
+
+        let (restored_files, skipped_files) =
+            if !journal.file_records.is_empty() && !journal.root.is_empty() {
+                let dir_clone = chat_dir.clone();
+                let op_clone = request.op_id.clone();
+                let root_clone = std::path::PathBuf::from(&journal.root);
+                let records = journal.file_records.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::rewind::restore::apply_undo_files(
+                        &dir_clone,
+                        &op_clone,
+                        &root_clone,
+                        &records,
+                    )
+                })
+                .await
+                .map_err(|e| EngineError::Other(format!("undo file worker failed: {e}")))?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+        handle
+            .doc
+            .undo_rewind_restore(&journal.marker_entry_id, &journal.cut_entries)
+            .map_err(|e| EngineError::Other(format!("undo transcript restore failed: {e}")))?;
+
+        let restored_ids: Vec<String> = journal.cut_entries.iter().map(|e| e.id.clone()).collect();
+        let prev_sessions = sessions.evict_session_refs(&request.chat_id);
+        gate.record_undo(&restored_ids, prev_sessions, None, now_ms());
+        let _ = store.save_gate(&request.chat_id, &gate);
+        journal.phase = crate::rewind::journal::Phase::Undone;
+        let _ = journal.save(&chat_dir);
+
+        handle.queue_paused.store(false, Ordering::Release);
+        handle.publish_messages();
+        self.save_snapshot(&handle);
+        Ok(zeron_proto::UndoRewindResponse {
+            op_id: request.op_id,
+            chat_id: request.chat_id,
+            rewind_epoch: gate.rewind_epoch,
+            restored_message_count: restored_ids.len() as u32,
+            restored_files,
+            skipped_files,
+        })
+    }
 }
 
 fn threshold_checkpoint_due(row_bytes: u64, row_count: u64, snapshot_bytes: u64) -> bool {
@@ -7672,6 +8158,134 @@ mod degrade_grace_tests {
         assert_eq!(active.chats[0].sync_state, ChatSyncState::Connecting);
         assert!(!active.chats[0].connected);
         assert!(!active.chats[0].delivery_live);
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn seed_chat2_recovers_from_409_conflict_via_at_floor() {
+        use super::{DocHost, DocHostConfig, EdgeConfig, lock};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use zeron_proto::HarnessId;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_line = headers.lines().next().unwrap_or("").to_owned();
+                lock(&seen_srv).push(req_line);
+                let resp = if i == 0 {
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 8\r\nConnection: close\r\n\r\nconflict"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "Test host".into(),
+                platform: "windows".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        let chat_id = "agy-stuck-409";
+        workspace
+            .create_chat(chat_id, None, Some("host"), None, None)
+            .unwrap();
+        let mut row = workspace.chat(chat_id).unwrap().unwrap();
+        row.room_gen = None;
+        workspace.import_chat_row(&row).unwrap();
+
+        let doc = Arc::new(zeron_doc::SessionDoc::init(chat_id).unwrap());
+        doc.push_message(&zeron_doc::SessionMessageEntry {
+            id: "m1".into(),
+            role: zeron_doc::MessageRole::User,
+            parts: vec![zeron_doc::MessagePart::Text {
+                id: "m1-t".into(),
+                text: "hello teamobi".into(),
+            }],
+            created_at: 1_700_000_000_000,
+            device_id: "host".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })
+        .unwrap();
+        store
+            .save_snapshot(chat_id, &doc.export_snapshot().unwrap())
+            .unwrap();
+
+        let edge = EdgeConfig::with_static_token(format!("http://{addr}"), "test-token");
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(edge.clone()),
+            },
+        );
+        host.set_workspace(workspace.clone());
+
+        host.seed_chat2(&edge, chat_id, doc).await.unwrap();
+        srv.await.unwrap();
+
+        let lines = lock(&seen).clone();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("POST /chat2/agy-stuck-409/checkpoint?seqCovered=0 "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("POST /chat2/agy-stuck-409/checkpoint?seqCovered=0&atFloor=1 "),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            store.snapshot_epoch(chat_id).unwrap(),
+            crate::chat2_host::CHAT2_DOC_EPOCH
+        );
+        assert_eq!(workspace.chat(chat_id).unwrap().unwrap().room_gen, Some(2));
         host.shutdown_workers().await;
     }
 }

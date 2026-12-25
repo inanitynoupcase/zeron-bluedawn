@@ -241,6 +241,7 @@
       "fit": "适合窗口",
       "actual_size": "实际大小",
       "copy_path": "拷贝路径",
+      "download": "另存副本…",
       "reveal": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "open_in_editor": "在编辑器中打开",
       "find": "查找",
@@ -261,6 +262,19 @@
       "gone": {
         "title": "{name} 已删除",
         "body": "磁盘上已没有此文件。Git 中仍有记录：从上次提交中恢复即可再次查看。"
+      },
+      "missing": {
+        "title": "在此工作区中未找到 {name}",
+        "body": "它可能位于其他文件夹或其他设备上。",
+        "incomplete": "搜索达到结果上限；请缩小路径范围。",
+        "search_on": "在 {device} 上搜索",
+        "searching_on": "正在 {device} 上搜索…",
+        "not_on_device": "在 {device} 上未找到 {name}。",
+        "unconfigured": "{device} 尚未配置对端搜索根目录。"
+      },
+      "ambiguous": {
+        "title": "有多个名为 {name} 的文件",
+        "body": "请选择要打开的文件。"
       },
       "error": {
         "title": "无法打开 {name}",
@@ -745,6 +759,9 @@
     },
     "transcript": {
       "copy_message": "拷贝消息",
+      "edit_prompt": "编辑提问",
+      "rewind_here": "回退到此处",
+      "rewound": "对话已回退",
       "switched": "已从 {from} 切换到 {to}",
       "message_from": "消息来自",
       "not_delivered": "未送达——重新发送",
@@ -978,6 +995,7 @@
       "unavailable_hint": "已设置的智能体会继续运行。Zeron 会在可以时再次查找。",
       "sign_in": "登录 {name}",
       "sign_in_hint": "在浏览器中打开以登录。",
+      "checking": "正在检查登录状态…",
       "banked_now_soon": "使用一次可立即重置会话和周限额。",
       "reset_using": "正在使用重置…",
       "reset_failed": "无法使用重置",
@@ -1923,6 +1941,8 @@
         "downloading_line": "可以继续工作。",
         "ready": "Zeron {version} 已准备好",
         "ready_line": "重新启动即可完成。如果不重新启动，退出 Zeron 时会自动安装。",
+        "busy": "正在等待活动会话结束",
+        "busy_line": "请等待或停止正在运行的会话，然后再点击“重新启动以更新”。",
         "restart": "重新启动以更新",
         "download_failed": "无法下载 Zeron {version}",
         "held": "暂时无法安装 Zeron {version}",
@@ -2393,7 +2413,7 @@
     },
     "voice": {
       "title": "语音",
-      "terms": "语音 听写 麦克风 模型 speech dictation microphone model parakeet cohere",
+      "terms": "语音 听写 麦克风 模型 speech dictation microphone model parakeet cohere gemini cloud",
       "description": "对着输入框说话。转写在本设备上完成,音频不会被保存或发送。",
       "couldnt": "语音无法完成此操作",
       "microphone": "麦克风",
@@ -2429,6 +2449,8 @@
         "unsupported": "这台电脑的处理器无法运行语音模型（需要 AVX2）。",
         "downloading": "正在下载 · {done} / {total}",
         "about_slow": "{size} · {n} 种语言 · 在这台电脑上较慢",
+        "about_cloud": "云端 · Gemini AI Studio · {n} 种语言",
+        "cloud_no_key": "云端 · 请在下方输入 Gemini API 密钥",
         "mb": "{n} MB",
         "gb": "{n} GB",
         "download": "下载",
@@ -2468,6 +2490,17 @@
         "uk": "乌克兰语",
         "vi": "越南语",
         "zh": "中文"
+      },
+      "cloud_key": {
+        "label": "Gemini API 密钥",
+        "configured": "已配置",
+        "description_empty": "输入 Gemini AI Studio 密钥以启用云端听写（保存在本地 voice-gemini-key 中）。",
+        "description_file": "已保存在本地（{hint}），用于 Gemini Flash-Lite 云端听写。",
+        "description_env": "已从环境变量读取（{hint}）。在此保存新密钥即可覆盖。",
+        "placeholder": "粘贴 Gemini API 密钥…",
+        "placeholder_replace": "输入新密钥以替换…",
+        "saved_toast": "已保存 Gemini API 密钥",
+        "cleared_toast": "已清除本地保存的 Gemini API 密钥"
       }
     },
     "mcp": {
@@ -3267,6 +3300,38 @@
         "cloud_needs_project": "Cloud 对话需要在项目中运行。请选择 Cloud 可以打开的项目。"
       }
     },
+    "rewind": {
+      "title": "回退对话",
+      "edit_title": "编辑提问并还原文件",
+      "picker_title": "跳转到之前的提问",
+      "loading": "正在检查变更的文件…",
+      "removed_summary": "{n, plural, other {将从此处移除 # 条消息。}}",
+      "no_files": "此提问之后没有记录到工作区文件变更。",
+      "no_prompts": "此对话中暂无更早的提问。",
+      "chat_only": "仅回退对话",
+      "edit_chat_only": "仅编辑提问",
+      "confirm": "回退",
+      "rewind_and_revert": "回退并还原 ({n})",
+      "edit_and_revert": "编辑并还原 ({n})",
+      "undo": "撤销",
+      "undo_banner": "{n, plural, other {已回退 · 移除了 # 条消息}}",
+      "editing_with_files": "{n, plural, other {正在编辑之前的提问 · 发送时还原 # 个文件}}",
+      "editing_chat_only": "正在编辑之前的提问 · 发送时仅回退对话",
+      "cancel_edit": "取消",
+      "stop_first": "请先停止当前运行中的回复再回退。",
+      "failed": "无法回退此对话。",
+      "coverage_partial": "仅记录了部分工作区快照，还原前请核对文件列表。",
+      "coverage_none": "此轮没有可用的文件快照，仅能回退对话。",
+      "overlap_warning": "有其他活跃对话共用此文件夹，冲突文件默认未勾选。",
+      "action_restore": "还原",
+      "action_delete": "删除",
+      "action_recreate": "重建",
+      "action_edit": "编辑",
+      "action_rewind": "回退",
+      "status_conflict": "冲突",
+      "status_overlap": "重叠",
+      "status_unsupported": "不支持"
+    },
     "composer": {
       "account_not_switched": "无法切换账号",
       "placeholder": "随便问，用 @ 提及…",
@@ -3675,7 +3740,8 @@
       "cant_delete": "无法在此删除文件",
       "not_deleted": "无法删除 {name}",
       "not_revealed": "无法在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示 {name}",
-      "not_opened": "无法打开 {name}"
+      "not_opened": "无法打开 {name}",
+      "not_downloaded": "无法保存 {name}"
     }
   },
   "engine": {

@@ -136,7 +136,13 @@ pub mod methods {
     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
+    pub const READ_WORKSPACE_BYTES: &str = "ReadWorkspaceBytes";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
+    pub const FIND_PEER_FILE: &str = "FindPeerFile";
+    pub const PREVIEW_REWIND: &str = "PreviewRewind";
+    pub const APPLY_REWIND: &str = "ApplyRewind";
+    pub const UNDO_REWIND: &str = "UndoRewind";
+    pub const GET_REWIND_STATE: &str = "GetRewindState";
     pub const MOVE_WORKSPACE_ENTRY: &str = "MoveWorkspaceEntry";
     pub const DELETE_WORKSPACE_ENTRY: &str = "DeleteWorkspaceEntry";
     pub const CREATE_WORKSPACE_ENTRY: &str = "CreateWorkspaceEntry";

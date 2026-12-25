@@ -64,6 +64,7 @@ struct Agents {
     installing: RefCell<Vec<String>>,
     logins: RefCell<HashMap<String, Login>>,
     sign_ins: RefCell<HashMap<String, SignIn>>,
+    sign_in_checking: RefCell<std::collections::HashSet<String>>,
     updates: RefCell<Option<Watch>>,
     wanted: Cell<bool>,
     loading: Cell<u64>,
@@ -543,6 +544,14 @@ fn openable(url: &str) -> bool {
             || url.starts_with("http://localhost:"))
 }
 
+fn can_add_agent(id: &str, harness: Option<zeron_proto::HarnessId>, cloud: bool) -> bool {
+    if cloud {
+        harness.is_some_and(|h| !zeron_proto::providers::cloud_credentials(h).is_empty())
+    } else {
+        id.starts_with("acp.") || harness.is_some_and(zeron_proto::providers::signs_in)
+    }
+}
+
 fn fraction(window: Option<&Json>) -> f64 {
     window
         .and_then(|w| w["usedFraction"].as_f64())
@@ -566,6 +575,7 @@ impl Agents {
             installing: RefCell::default(),
             logins: RefCell::default(),
             sign_ins: RefCell::default(),
+            sign_in_checking: RefCell::default(),
             updates: RefCell::default(),
             wanted: Cell::new(false),
             loading: Cell::new(0),
@@ -637,7 +647,7 @@ impl Agents {
                     ("groups", groups.unwrap_or(Value::Nil)),
                     (
                         "can_add",
-                        Value::Bool(!cloud || harness.is_some_and(|h| !zeron_proto::providers::cloud_credentials(h).is_empty())),
+                        Value::Bool(can_add_agent(id, harness, cloud)),
                     ),
                     (
                         "cloud_note",
@@ -707,6 +717,10 @@ impl Agents {
                     (
                         "signed_in",
                         sign_ins.get(id).map_or(Value::Nil, |s| Value::Bool(s.signed_in)),
+                    ),
+                    (
+                        "sign_in_checking",
+                        Value::Bool(self.sign_in_checking.borrow().contains(id)),
                     ),
                     (
                         "signed_in_as",
@@ -788,6 +802,7 @@ impl Agents {
         self.installing.borrow_mut().clear();
         self.logins.borrow_mut().clear();
         self.sign_ins.borrow_mut().clear();
+        self.sign_in_checking.borrow_mut().clear();
         self.resets.borrow_mut().clear();
         self.reset_generation.set(self.reset_generation.get() + 1);
         self.updates.borrow_mut().take();
@@ -825,9 +840,27 @@ impl Agents {
         {
             Ok(Json::Array(list)) if self.loading.get() == run => {
                 remember_icons(&list);
+                let registry: Vec<String> = list
+                    .iter()
+                    .filter(|h| h["enabled"].as_bool().unwrap_or(true) && h["installed"].as_bool().unwrap_or(true))
+                    .filter_map(|h| h["id"].as_str().filter(|id| id.starts_with("acp.")).map(str::to_owned))
+                    .collect();
                 *self.harnesses.borrow_mut() = list;
+                {
+                    let sign_ins = self.sign_ins.borrow();
+                    let mut checking = self.sign_in_checking.borrow_mut();
+                    for id in &registry {
+                        if !sign_ins.contains_key(id) {
+                            checking.insert(id.clone());
+                        }
+                    }
+                }
                 self.look.set(Look::Ready);
                 self.publish();
+                for id in registry {
+                    let agents = self.clone();
+                    engine::get().spawn(async move { agents.load_sign_in(id, false).await });
+                }
             }
             Ok(_) if self.loading.get() != run => return,
             Ok(_) | Err(_) => {
@@ -840,28 +873,22 @@ impl Agents {
         }
         self.load_accounts(false).await;
         self.load_accounts(true).await;
-        let registry: Vec<String> = self
-            .harnesses
-            .borrow()
-            .iter()
-            .filter(|h| h["enabled"].as_bool().unwrap_or(true) && h["installed"].as_bool().unwrap_or(true))
-            .filter_map(|h| h["id"].as_str().filter(|id| id.starts_with("acp.")).map(str::to_owned))
-            .collect();
-        for id in registry {
-            let agents = self.clone();
-            engine::get().spawn(async move { agents.load_sign_in(id, false).await });
-        }
     }
 
     async fn load_sign_in(self: Rc<Self>, id: String, refresh: bool) {
         let Some(registry_id) = id.strip_prefix("acp.") else { return };
         let asked_of = self.target.borrow().clone();
+        if !self.sign_ins.borrow().contains_key(&id) {
+            self.sign_in_checking.borrow_mut().insert(id.clone());
+            self.publish();
+        }
         let said = engine::get()
             .call("GetAcpAgentSignIn", self.addressed(json!({ "id": registry_id, "refresh": refresh })))
             .await;
         if *self.target.borrow() != asked_of {
             return;
         }
+        self.sign_in_checking.borrow_mut().remove(&id);
         match said {
             Ok(state) => {
                 let signing_out = self.sign_ins.borrow().get(&id).is_some_and(|s| s.signing_out);
@@ -877,7 +904,10 @@ impl Agents {
                 );
                 self.publish();
             }
-            Err(error) => eprintln!("zeron-zgx: agents: {id} didn't say whether it's signed in: {error}"),
+            Err(error) => {
+                eprintln!("zeron-zgx: agents: {id} didn't say whether it's signed in: {error}");
+                self.publish();
+            }
         }
     }
 
@@ -2066,10 +2096,14 @@ fn device_accounts_value(accounts: &[Json], cloud: bool) -> Value {
             .into_iter()
             .flatten()
             .map(|w| {
-                Value::record([
+                let mut fields = vec![
                     ("label", Value::from(w["label"].as_str().unwrap_or_default())),
                     ("used", Value::from(w["usedFraction"].as_f64().unwrap_or(0.).clamp(0., 1.))),
-                ])
+                ];
+                if let Some(at) = w["resetsAt"].as_str().and_then(epoch_secs) {
+                    fields.push(("resets", Value::from(at as f64)));
+                }
+                Value::record(fields)
             })
             .collect();
         let mut fields = vec![
@@ -2237,7 +2271,7 @@ mod tests {
     fn a_device_lists_only_agents_that_sign_in_and_report_usage() {
         let value = device_accounts_value(&[
             json!({ "id": "a", "harness": "claude-code", "email": "a@example.test", "active": true, "switchable": true,
-                "planLabel": "Max", "usageWindows": [{ "label": "Week", "usedFraction": 1.4 }] }),
+                "planLabel": "Max", "usageWindows": [{ "label": "Week", "usedFraction": 1.4, "resetsAt": "2026-11-26T21:17:50Z" }] }),
             json!({ "id": "b", "harness": "antigravity", "active": true, "switchable": true }),
             json!({ "id": "c", "harness": "hermes", "active": true, "switchable": true, "usageError": "no" }),
             json!({ "id": "d", "harness": "acp.someone", "active": true }),
@@ -2249,6 +2283,10 @@ mod tests {
         assert!(rows[0].field("can_switch").is_some_and(Value::truthy));
         let windows = rows[0].field("windows").unwrap().list().to_vec();
         assert_eq!(windows[0].field("used").and_then(Value::as_f64), Some(1.0));
+        assert_eq!(
+            windows[0].field("resets").and_then(Value::as_f64),
+            epoch_secs("2026-11-26T21:17:50Z").map(|s| s as f64),
+        );
         let antigravity = value.field("antigravity").expect("antigravity").list().to_vec();
         assert!(antigravity[0].field("windows").unwrap().list().is_empty());
         assert!(value.field("acp.someone").is_none());
@@ -2883,6 +2921,14 @@ mod tests {
             );
             assert!(agents.switch_locks.borrow().is_empty());
         });
+    }
+
+    #[test]
+    fn can_add_hides_omp_and_keeps_sign_in_providers_and_acp() {
+        use super::{can_add_agent, harness_id};
+        assert!(!can_add_agent("omp", harness_id("omp"), false));
+        assert!(can_add_agent("antigravity", harness_id("antigravity"), false));
+        assert!(can_add_agent("acp.own.dsh", harness_id("acp.own.dsh"), false));
     }
 }
 

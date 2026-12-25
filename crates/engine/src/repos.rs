@@ -1169,6 +1169,9 @@ impl Repos {
     }
 
     pub async fn workspace_checkout(&self, repo_path: &Path, candidate: &Path) -> Option<PathBuf> {
+        if let Some(same) = self.same_folder(repo_path, candidate).await {
+            return Some(same);
+        }
         let repo_path = repo_path.to_path_buf();
         let candidate = candidate.to_path_buf();
         let worktrees = self.worktree_paths(&repo_path).await.unwrap_or_default();

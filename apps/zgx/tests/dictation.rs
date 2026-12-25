@@ -109,7 +109,7 @@ fn last(heard: &Heard, op: &str) -> Json {
 }
 fn flag(app: &TestApp, key: &str) -> Option<bool> {
     app.host.states().into_iter().find_map(|(k, v)| match v {
-        Value::Bool(b) if k == key => Some(b),
+        Value::Bool(b) if k.replace('\\', "/") == key => Some(b),
         _ => None,
     })
 }
@@ -118,7 +118,7 @@ fn state(app: &TestApp, key: &str) -> String {
         .states()
         .into_iter()
         .find_map(|(k, v)| {
-            if k == key {
+            if k.replace('\\', "/") == key {
                 if let Value::Str(s) = v {
                     Some(s.to_string())
                 } else {
@@ -381,7 +381,6 @@ fn dictation_waveform_follows_levels_with_no_script_between_slots() {
     eprintln!("voice waveform: 30 frames finalizing {sweep} calls, 30 frames starting {breath} calls (the clock)");
     assert_eq!(a.error(), None);
 }
-
 fn field() -> (TestApp, Heard) {
     let (mut a, heard) = at("text_area_dictation_fixture.luau", ultra());
     a.click("role:textbox \"Notes\"");
@@ -516,10 +515,15 @@ thread_local! { static KEPT: RefCell<Vec<tempfile::TempDir>> = RefCell::default(
 fn upgrading(installed: Rc<RefCell<Vec<String>>>) -> (TestApp, Heard) {
     let dir = tempfile::tempdir().unwrap();
     for (key, value) in [(DICTATION_ON, "true"), (MODEL, "\"cohere-transcribe-q5\"")] {
-        let name = key.replace('/', "%2F").replace(':', "%3A");
         let script = dir.path().join("dictation_fixture.luau");
         std::fs::create_dir_all(&script).unwrap();
+        let name = key.replace('/', "%2F").replace(':', "%3A");
         std::fs::write(script.join(format!("{name}.json")), value).unwrap();
+        #[cfg(windows)]
+        {
+            let win_name = key.replace('/', "%5C").replace(':', "%3A");
+            std::fs::write(script.join(format!("{win_name}.json")), value).unwrap();
+        }
     }
     let (mut a, heard) = kept_at("dictation_fixture.luau", installed, Some(dir.path().to_owned()));
     KEPT.with(|k| k.borrow_mut().push(dir));
@@ -588,7 +592,12 @@ fn a_replacement_that_fails_is_tried_again_and_another_choice_is_kept() {
     assert_eq!(state(&a, UPGRADE), COHERE);
     press(&mut a);
     assert!(a.wait_until(|_| ops(&heard, "download") == 2));
-    a.host.set_state(MODEL, Value::from_json("\"parakeet-ultra-q8\"").unwrap()).unwrap();
+    let model_key = if cfg!(windows) {
+        MODEL.replace('/', "\\")
+    } else {
+        MODEL.to_owned()
+    };
+    a.host.set_state(&model_key, Value::from_json("\"parakeet-ultra-q8\"").unwrap()).unwrap();
     a.frames(5);
     assert_eq!(state(&a, UPGRADE), "");
     fetched(&mut a, "ready");
@@ -621,4 +630,78 @@ fn the_shortcut_after_a_field_closes_goes_to_the_last_one_visited() {
     let words = "你好 🌎";
     assert_eq!(closing_the_first_of_two_fields(&["Second", "First"]), ["", "", words], "draft, first, second");
     assert_eq!(closing_the_first_of_two_fields(&["Second", "Message", "First"]), [words, "", ""], "draft, first, second");
+}
+#[test]
+fn voice_page_saves_and_clears_gemini_cloud_key() {
+    let saved_key: Rc<RefCell<Option<String>>> = Rc::default();
+    let heard: Heard = Rc::default();
+    let saved_cb = saved_key.clone();
+    let heard_cb = heard.clone();
+    let mut a = TestApp::new(move |r| {
+        let host = ScriptHost::new(
+            r,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui").join("voice_fixture.luau"),
+        );
+        host.shared("dictation", Value::from_json(r#"{"phase":"idle"}"#).unwrap());
+        host.action("dictation.guard", |_| {});
+        let saved_inner = saved_cb.clone();
+        let heard_inner = heard_cb.clone();
+        host.async_action("dictation.call", move |v: Value| {
+            let args: Json = serde_json::from_str(&v.to_json()).unwrap();
+            heard_inner.borrow_mut().push(args.clone());
+            let status = |k: &Option<String>| {
+                let configured = k.is_some();
+                json!({
+                    "supported": true,
+                    "models": [
+                        {"id":ULTRA, "name":"Parakeet Ultra", "size":740363168, "memory":1150000000,
+                            "installed":false, "present":false, "marks":["nvidia", "moondream"],
+                            "languages":vec![""; 25]},
+                        {"id":"gemini-3.1-flash-lite", "name":"Gemini 3.1 Flash-Lite", "size":0, "memory":0,
+                            "installed":configured, "present":false, "slow":false, "cloud":true,
+                            "marks":["provider-gemini"], "languages":vec![""; 26]},
+                    ],
+                    "cloud_key": {
+                        "configured": configured,
+                        "source": if configured { "file" } else { "none" },
+                        "hint": k.as_ref().map(|_| "AIza…7890"),
+                        "saved": configured,
+                    },
+                })
+            };
+            let answer = match args["op"].as_str() {
+                Some("status") => status(&saved_inner.borrow()),
+                Some("set_cloud_key") => {
+                    let k = args["key"].as_str().unwrap_or("").trim().to_owned();
+                    *saved_inner.borrow_mut() = (!k.is_empty()).then_some(k);
+                    status(&saved_inner.borrow())
+                }
+                Some("clear_cloud_key") => {
+                    *saved_inner.borrow_mut() = None;
+                    status(&saved_inner.borrow())
+                }
+                Some("inputs") => json!([]),
+                _ => Json::Null,
+            };
+            async move { Ok(Value::from_json(&answer.to_string()).unwrap()) }
+        });
+        host
+    });
+    a.ui.scene.borrow_mut().resize(960., 700.);
+    assert!(a.wait_until(|_| ops(&heard, "status") >= 1));
+    a.frames(10);
+    assert!(a.tree().contains("Gemini API key"), "{}", a.tree());
+    assert!(a.tree().contains("Cloud · Enter a Gemini API key below"), "{}", a.tree());
+    assert!(a.find("role:button \"Clear\"").is_none(), "{}", a.tree());
+    a.type_text("role:textbox \"Gemini API key\"", "  AIzaTestKey1234567890  ");
+    a.frames(3);
+    a.click("role:button \"Save\"");
+    assert!(a.wait_until(|_| ops(&heard, "set_cloud_key") == 1));
+    assert_eq!(last(&heard, "set_cloud_key")["key"], "AIzaTestKey1234567890");
+    assert!(a.wait_until(|a| a.tree().contains("Configured") && a.find("role:button \"Clear\"").is_some()), "{}", a.tree());
+    assert!(a.find("role:button \"Use\"").is_some(), "{}", a.tree());
+    a.click("role:button \"Clear\"");
+    assert!(a.wait_until(|_| ops(&heard, "clear_cloud_key") == 1));
+    assert!(a.wait_until(|a| !a.tree().contains("Configured") && a.find("role:button \"Clear\"").is_none()), "{}", a.tree());
+    assert_eq!(a.error(), None);
 }

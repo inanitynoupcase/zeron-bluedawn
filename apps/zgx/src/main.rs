@@ -20,6 +20,7 @@ mod editor_menu;
 mod errors;
 mod favicons;
 mod files;
+mod html_preview;
 mod fonts;
 mod github;
 mod haptics;
@@ -170,6 +171,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     relaunch::remember();
     if std::env::var_os("ZGX_CHECK").is_none() {
         unsafe { std::env::set_var("ZGX_CHECK", "0") };
+    }
+    #[cfg(windows)]
+    if std::env::var_os("ZGX_POPUP_WINDOWS").is_none() {
+        unsafe { std::env::set_var("ZGX_POPUP_WINDOWS", "0") };
     }
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none() {

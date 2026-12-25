@@ -15,12 +15,14 @@ pub fn from_reply(
 }
 
 pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, Option<String>)> {
-    let groups = body.get("groups")?.as_array()?;
+    let data = body.pointer("/command/data").unwrap_or(body);
+    let groups = data.get("groups")?.as_array()?;
     let mut ranked = Vec::new();
     for group in groups {
         let name = group
             .get("displayName")
             .or_else(|| group.get("display_name"))
+            .or_else(|| group.get("name"))
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let (group_rank, group_label) = antigravity_group(name);
@@ -41,7 +43,10 @@ pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, O
                 AgentUsageWindow {
                     label: format!("{group_label} {span}"),
                     used_fraction: (1.0 - remaining).clamp(0.0, 1.0) as f32,
-                    resets_at: parse_when(bucket.get("resetTime").or_else(|| bucket.get("reset_time"))),
+                    resets_at: parse_when(
+                        bucket.get("resetTime").or_else(|| bucket.get("reset_time")),
+                    )
+                    .filter(|t| t.timestamp() > 0),
                 },
             ));
         }
@@ -49,7 +54,7 @@ pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, O
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     let plan = ["paidTier", "currentTier"]
         .iter()
-        .filter_map(|tier| body.get(*tier))
+        .filter_map(|tier| data.get(*tier).or_else(|| body.get(*tier)))
         .find(|tier| tier.get("id").and_then(|id| id.as_str()).is_some_and(|id| id != "free-tier"))
         .and_then(|tier| tier.get("name")?.as_str())
         .filter(|name| !name.is_empty())
@@ -80,6 +85,7 @@ fn antigravity_span(bucket: &serde_json::Value) -> (u8, String) {
             let name = bucket
                 .get("displayName")
                 .or_else(|| bucket.get("display_name"))
+                .or_else(|| bucket.get("name"))
                 .and_then(|n| n.as_str())
                 .map(|n| n.trim_end_matches(" Remaining").trim_end_matches(" Limit").trim())
                 .filter(|n| !n.is_empty())
@@ -199,6 +205,32 @@ pub fn parse_when(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_parses_cli_usage_json_envelope() {
+        let body = serde_json::json!({
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            { "name": "5h Limit", "window": "5h", "remaining_fraction": 0.6, "reset_time": "2026-12-20T00:00:00Z" },
+                            { "name": "Weekly Limit", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" }
+                        ]
+                    }],
+                    "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" }
+                }
+            }
+        });
+        let (windows, plan) = antigravity(&body).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "Gemini Session");
+        assert!((windows[0].used_fraction - 0.4).abs() < 1e-6);
+        assert!(windows[0].resets_at.is_some());
+        assert_eq!(windows[1].label, "Gemini Week");
+        assert_eq!(windows[1].resets_at, None, "epoch placeholder filtered out");
+        assert_eq!(plan.as_deref(), Some("Google AI Ultra"));
+    }
 
     #[test]
     fn antigravity_limits_by_group_and_span() {

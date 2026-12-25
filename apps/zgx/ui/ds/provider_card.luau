@@ -62,21 +62,30 @@ function M.reset_words(at: number?, now: number?): string?
 	return locale.s("ds.provider_card.resets_at", { when = when })
 end
 
+local function same_local_day(a: number, b: number): boolean
+	local da = os.date("*t", math.floor(a)) :: any
+	local db = os.date("*t", math.floor(b)) :: any
+	return da.year == db.year and da.month == db.month and da.day == db.day
+end
+
 function M.when_words(at: number?, now: number?): string?
-	if not at then
+	if type(at) ~= "number" then
 		return nil
 	end
-	local left = at - (now or os.time())
-	return if left < 22 * 3600 then locale.clock(at) elseif left < 7 * 86400 then locale.weekday(at) else locale.month_day(at)
+	local ref = now or os.time()
+	if at - ref <= 0 then
+		return nil
+	end
+	return if same_local_day(at, ref) then locale.clock(at) else `{locale.month_day(at)}, {locale.clock(at)}`
 end
 
 local function level(fraction: number): string
 	return if fraction >= 0.95 then "danger" elseif fraction >= 0.8 then "warning" else "accent"
 end
 
-local METER = { label = 52, bar = 88, percent = 34 }
+local METER = { label = 52, bar = 88, percent = 34, reset = 114 }
 
-local function meter(label: string, fraction: () -> number): Node
+local function meter(label: string, fraction: () -> number, resets: (() -> string?)?, show_resets: (() -> boolean)?): Node
 	local function tone(): string
 		return level(fraction())
 	end
@@ -111,6 +120,22 @@ local function meter(label: string, fraction: () -> number): Node
 				return if t == "accent" then "$text.tertiary" else `$zeron.tone.{t}.ink`
 			end,
 		},
+		if resets and show_resets
+			then ui.show(show_resets, ui.text {
+				function(): string
+					return resets() or ""
+				end,
+				w = METER.reset,
+				shrink = 0,
+				align = "right",
+				tabular = true,
+				truncate = true,
+				lines = 1,
+				text_size = "$font.size.xs",
+				line_height = "$font.line.xs",
+				color = "$text.tertiary",
+			})
+			else nil,
 	}
 end
 
@@ -167,6 +192,7 @@ export type CardProps = {
 	on_open_page: (() -> ())?,
 	login_code: (() -> string?)?,
 	signed_in: (() -> boolean?)?,
+	sign_in_checking: (() -> boolean)?,
 	signed_in_as: (() -> string?)?,
 	can_sign_out: (() -> boolean)?,
 	signing_out: (() -> boolean)?,
@@ -319,6 +345,15 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 		end
 		return a.plan
 	end
+	local function session_reset(): string?
+		return M.when_words(row:get().session_resets)
+	end
+	local function week_reset(): string?
+		return M.when_words(row:get().week_resets)
+	end
+	local function has_reset(): boolean
+		return session_reset() ~= nil or week_reset() ~= nil
+	end
 	local function resets(): string?
 		local a = row:get()
 		local parts: { string } = {}
@@ -364,8 +399,8 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 						return resets() or locale.s("ds.provider_card.windows")
 					end,
 				},
-				meter("ds.provider_card.session", session),
-				meter("ds.provider_card.week", week),
+				meter("ds.provider_card.session", session, session_reset, has_reset),
+				meter("ds.provider_card.week", week, week_reset, has_reset),
 			}),
 			ui.show(function(): boolean
 				return row:get().credit_meter == true
@@ -631,8 +666,20 @@ local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?
 		end
 		local card = c :: CardProps
 		return ui.presence(function(): string
-			return if (card.signed_in :: any)() == true then "in" else "out"
+			if (card.signed_in :: any)() == true then
+				return "in"
+			end
+			if card.sign_in_checking and card.sign_in_checking() then
+				return "checking"
+			end
+			return "out"
 		end, function(state: string): Node
+			if state == "checking" then
+				return Settings.Row {
+					label = locale.t("ds.provider_card.checking"),
+					lead = M.disc(progress.ProgressRing { size = 16, tone = "neutral", label = locale.s("ds.provider_card.checking") }),
+				}
+			end
 			if state ~= "in" then
 				return sign_in()
 			end

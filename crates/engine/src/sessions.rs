@@ -384,6 +384,7 @@ struct Inner {
     generated_images: OnceLock<(crate::uploads::Uploads, std::path::PathBuf)>,
     scratch_root: OnceLock<std::path::PathBuf>,
     turn_listener: OnceLock<TurnListener>,
+    rewind: OnceLock<crate::rewind::RewindStore>,
     plugins: OnceLock<crate::plugins::Plugins>,
     mcp_servers: OnceLock<Arc<crate::mcp_servers::McpServers>>,
     warm: Mutex<HashMap<String, warm_start::WarmStart>>,
@@ -578,6 +579,7 @@ impl SessionsEngine {
                 generated_images: OnceLock::new(),
                 scratch_root: OnceLock::new(),
                 turn_listener: OnceLock::new(),
+                rewind: OnceLock::new(),
                 plugins: OnceLock::new(),
                 mcp_servers: OnceLock::new(),
                 warm: Mutex::new(HashMap::new()),
@@ -785,6 +787,60 @@ impl SessionsEngine {
         if slot.is_none() {
             *slot = Some(host);
         }
+    }
+
+    pub fn set_rewind(&self, store: crate::rewind::RewindStore) {
+        let _ = self.inner.rewind.set(store);
+    }
+
+    pub(crate) fn evict_session_refs(&self, chat_id: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some(known) = lock(&self.inner.harness_sessions).remove(chat_id)
+            && !known.session_id.is_empty()
+        {
+            ids.push(known.session_id);
+        }
+        if let Some(ws) = self.inner.workspace() {
+            if let Some(stored) = ws.chat_harness_session(chat_id)
+                && !stored.session_id.is_empty()
+            {
+                ids.push(stored.session_id);
+            }
+            ws.set_chat_harness_session(chat_id, "", "", None);
+        }
+        if let Some((jid, _, _)) = self.inner.journal_harness_session(chat_id)
+            && !jid.is_empty()
+        {
+            ids.push(jid);
+        }
+        let mut rejected = lock(&self.inner.rejected_resumes);
+        let entry = rejected.entry(chat_id.to_owned()).or_default();
+        for id in &ids {
+            entry.insert(id.clone());
+        }
+        ids
+    }
+
+    pub(crate) fn capture_pre_turn_snapshot(&self, chat_id: &str, user_id: &str, cwd: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let chat_id = chat_id.to_owned();
+        let user_id = user_id.to_owned();
+        let cwd = cwd.to_owned();
+        Box::pin(async move {
+            let Some(store) = self.inner.rewind.get().cloned() else {
+                return;
+            };
+            if cwd.is_empty() {
+                return;
+            }
+            store.invalidate_undo_on_send(&chat_id);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1800),
+                tokio::task::spawn_blocking(move || {
+                    store.capture_pre_turn(&chat_id, &user_id, std::path::Path::new(&cwd));
+                }),
+            )
+            .await;
+        })
     }
 
     pub fn clear_doc_host(&self) {
@@ -1374,6 +1430,7 @@ impl SessionsEngine {
         request.disable_native_subagents = false;
         request.code_mode = false;
         request.zeron_mcp_only = false;
+        let mut pre_turn_captured = false;
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -1459,6 +1516,9 @@ impl SessionsEngine {
                     attachments: request.attachments.clone(),
                     config: reconfigure.then(|| Box::new(request.clone())),
                 };
+                self.capture_pre_turn_snapshot(chat_id, &user_id, &request.cwd)
+                    .await;
+                pre_turn_captured = true;
                 if let Ok(permit) = steer_tx.reserve().await {
                     let handle = self.doc_handle(chat_id)?;
                     match self.inner.registry.while_update_clear(harness_id, || {
@@ -1558,6 +1618,10 @@ impl SessionsEngine {
             self.inner.journal.clear_resume_attempts(chat_id);
         }
         if !idle {
+            if !pre_turn_captured {
+                self.capture_pre_turn_snapshot(chat_id, &user_id, &request.cwd)
+                    .await;
+            }
             self.inner
                 .note_provider_switch(chat_id, harness_id, &handle, Some(&user_id));
             handle.write_user_message(&user_id, &request.prompt, now_ms())?;
@@ -1575,9 +1639,14 @@ impl SessionsEngine {
         let zeron_mcp_only = self.inner.zeron_mcp_only(harness_id);
         let delegation = self.inner.delegation(chat_id);
 
+        let live = |id: &String| !self.inner.resume_was_rejected(chat_id, id);
+        if let Some(existing) = request.resume.as_ref()
+            && !live(existing)
+        {
+            request.resume = None;
+        }
         let mut resume_injected = false;
         if request.resume.is_none() {
-            let live = |id: &String| !self.inner.resume_was_rejected(chat_id, id);
             request.resume = self
                 .inner
                 .resume_for(chat_id, &request.cwd, harness_id)
@@ -2074,6 +2143,14 @@ impl SessionsEngine {
             attachments,
             config: None,
         };
+        if let Some(cwd) = self
+            .last_request(chat_id)
+            .map(|r| r.cwd)
+            .filter(|c| !c.is_empty())
+        {
+            self.capture_pre_turn_snapshot(chat_id, &user_id, &cwd)
+                .await;
+        }
         let Ok(permit) = steer_tx.reserve().await else {
             return Ok(SteerOutcome::NotSteerable);
         };
@@ -4165,6 +4242,10 @@ impl Inner {
         lock(&self.rejected_resumes)
             .get(chat_id)
             .is_some_and(|ids| ids.contains(session_id))
+            || self
+                .rewind
+                .get()
+                .is_some_and(|store| store.is_session_forbidden(chat_id, session_id))
     }
 
     fn reject_resume(
@@ -4365,6 +4446,32 @@ impl Inner {
         current: Option<&str>,
         provider: ProviderSession<'_>,
     ) -> Option<String> {
+        let rewind_pending = self
+            .rewind
+            .get()
+            .and_then(|store| store.pending_replay(chat_id));
+        if rewind_pending.is_some() {
+            if native_command(prompt, harness_id) {
+                return None;
+            }
+            let mut entries = doc.read_entries().unwrap_or_default();
+            entries.retain(|entry| {
+                Some(entry.id.as_str()) != current
+                    && !(entry.role == zeron_doc::MessageRole::System
+                        && entry.id.starts_with("rewind-"))
+            });
+            let note = rewind_pending
+                .and_then(|p| p.workspace_note)
+                .unwrap_or_default();
+            let intro = if note.is_empty() {
+                "This conversation was rewound to an earlier turn. Later turns were removed and are not part of this conversation. The remaining prior conversation is below as context; answer the final request as the direct continuation.".to_owned()
+            } else {
+                format!(
+                    "This conversation was rewound to an earlier turn. Later turns were removed and are not part of this conversation.\n{note}\nThe remaining prior conversation is below as context; answer the final request as the direct continuation."
+                )
+            };
+            return format_history_prompt(&entries, prompt, &intro);
+        }
         let side_chat = self
             .workspace()
             .and_then(|ws| ws.chat(chat_id).ok().flatten())
@@ -7902,6 +8009,11 @@ async fn drive_run(
                 saw_session_started = true;
                 inner.remember_harness_session(&chat_id, session_id, cwd, harness_id);
                 note_fork_history_session(&doc, carried_history, session_id);
+                if carried_history
+                    && let Some(store) = inner.rewind.get()
+                {
+                    store.mark_replay_delivered(&chat_id);
+                }
                 if !resume_state.idle {
                     Inner::note_provider_session(
                         &doc,
@@ -7919,6 +8031,11 @@ async fn drive_run(
             } => {
                 inner.remember_harness_session(&chat_id, session_id, &run_cwd, harness_id);
                 note_fork_history_session(&doc, carried_history, session_id);
+                if carried_history
+                    && let Some(store) = inner.rewind.get()
+                {
+                    store.mark_replay_delivered(&chat_id);
+                }
                 let cwd = run_session
                     .take()
                     .filter(|(started, _)| started == session_id)
@@ -8049,6 +8166,12 @@ async fn drive_run(
         }
 
         if let AgentEvent::Done { status, .. } = &event {
+            if let Some(store) = inner.rewind.get().cloned() {
+                let cid = chat_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.capture_post_turn(&cid);
+                });
+            }
             let pending_pair = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)

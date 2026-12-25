@@ -2625,6 +2625,9 @@ fn remove_whole(dir: &Path) -> bool {
 }
 
 fn leave_github_feed(directory: &Path) {
+    if super::is_custom_build() {
+        return;
+    }
     let config = directory.join(CONFIG);
     let on_github = std::fs::read(&config)
         .ok()
@@ -3268,6 +3271,16 @@ async fn pinned_release(edge_url: &str, version: &str) -> Option<(String, super:
     let response = super::fetch_release_metadata(&client, &manifest_url).await.ok()?;
     if !response.status.is_success() {
         return None;
+    }
+    if let Some(pubkey) = super::custom_update_pubkey() {
+        let sig_url = format!("{manifest_url}.sig");
+        let sig_response = super::fetch_release_metadata(&client, &sig_url).await.ok()?;
+        if !sig_response.status.is_success() {
+            return None;
+        }
+        if super::verify_manifest_signature(&response.body, &sig_response.body, pubkey).is_err() {
+            return None;
+        }
     }
     let mut manifest: super::Manifest = serde_json::from_slice(&response.body).ok()?;
     if manifest.version.trim() != version {

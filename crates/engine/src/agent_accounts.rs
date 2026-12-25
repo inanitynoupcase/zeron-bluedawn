@@ -445,6 +445,7 @@ enum NoCredentials {
     Missing,
     KeyExpired,
     Unsupported,
+    Ineligible,
 }
 
 impl ProbeError {
@@ -484,6 +485,9 @@ impl ProbeError {
             }
             ProbeError::Http { .. } | ProbeError::Schema => Duration::from_secs(15 * 60),
             ProbeError::Network { .. } => Duration::from_secs(MIN),
+            ProbeError::NoCredentials {
+                why: NoCredentials::Ineligible,
+            } => Duration::from_secs(7 * 24 * 60 * 60),
             ProbeError::Unauthorized { .. }
             | ProbeError::NoCredentials { .. }
             | ProbeError::UntrustedEndpoint => Duration::from_secs(10 * 60),
@@ -604,7 +608,7 @@ impl Default for ProbeEndpoints {
             nous_portal: usage::NOUS_PORTAL.into(),
             google_token: "https://oauth2.googleapis.com/token".into(),
             google_userinfo: "https://openidconnect.googleapis.com/v1/userinfo".into(),
-            antigravity_api: usage::ANTIGRAVITY_API.into(),
+            antigravity_api: String::new(),
             allow_slot_refresh: true,
             allow_loopback_http: false,
         }
@@ -2480,6 +2484,7 @@ impl AgentAccounts {
         })
     }
 
+    #[allow(dead_code)]
     async fn google_userinfo_email(&self, access_token: &str) -> Option<String> {
         let info = self
             .inner
@@ -2501,58 +2506,7 @@ impl AgentAccounts {
     }
 
     async fn google_email(&self, blob: &serde_json::Value) -> Option<String> {
-        if let (Some(refresh), Some(client_id)) =
-            (str_field(blob, "refresh_token"), str_field(blob, "client_id"))
-        {
-            let form = [
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh.as_str()),
-                ("client_id", client_id.as_str()),
-                ("client_secret", blob["client_secret"].as_str().unwrap_or_default()),
-            ];
-            let endpoints = &self.inner.endpoints;
-            let refreshed = self
-                .inner
-                .http
-                .post(&endpoints.google_token)
-                .form(&form)
-                .timeout(HTTP_TIMEOUT)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status);
-            let token: serde_json::Value = match refreshed {
-                Ok(res) => res.json().await.ok()?,
-                Err(error) => {
-                    tracing::warn!(error = %crate::http_error::describe_http_error(error), "Google login: no token to look its account up with");
-                    return None;
-                }
-            };
-            if let Some(email) = token["id_token"]
-                .as_str()
-                .and_then(jwt_claims)
-                .and_then(|claims| str_field(&claims, "email"))
-                .filter(|email| email.contains('@'))
-            {
-                return Some(email);
-            }
-            return self
-                .google_userinfo_email(token["access_token"].as_str()?)
-                .await;
-        }
-        if let Some(access_token) = antigravity_access_token(blob)
-            && let Some(email) = self.google_userinfo_email(&access_token).await
-        {
-            return Some(email);
-        }
-        if is_unified_antigravity_token(blob)
-            && let Some(acp) = self.acp_harness(HarnessId::Antigravity)
-            && acp.uses_unified_antigravity_cli()
-            && let Ok(refreshed) = acp.refresh_antigravity_oauth_token(blob).await
-            && let Some(access_token) = antigravity_access_token(&refreshed)
-        {
-            return self.google_userinfo_email(&access_token).await;
-        }
-        None
+        antigravity_local_email(blob)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3787,6 +3741,17 @@ impl AgentAccounts {
         (None, None)
     }
 
+    pub(crate) fn live_antigravity_key(&self) -> Option<String> {
+        let home = self.inner.config.antigravity_home.as_ref()?;
+        if zeron_harness::acp::antigravity_saved_auth_method(home)
+            .is_some_and(|method| method != "oauth-personal")
+        {
+            return None;
+        }
+        let token = read_antigravity_token_file(home)?;
+        antigravity_file_login(&token, None).map(|d| d.account_key)
+    }
+
     async fn detect_antigravity_file(&self) -> Option<Detected> {
         let home = self.inner.config.antigravity_home.as_ref()?;
         if zeron_harness::acp::antigravity_saved_auth_method(home)
@@ -4166,13 +4131,24 @@ impl AgentAccounts {
             tracing::warn!(slot = %id, "live Claude login is older than its slot; slot kept");
             return Ok(());
         }
-        let profile = match d.identity_known {
+        let mut profile = match d.identity_known {
             true => d.profile.clone(),
             false => existing_slot
                 .as_ref()
                 .map(|existing| existing.profile.clone())
                 .unwrap_or_else(|| d.profile.clone()),
         };
+        if let Some(ref existing) = existing_slot {
+            if profile.plan.is_none() {
+                profile.plan = existing.profile.plan.clone();
+            }
+            if profile.display_name.is_none() {
+                profile.display_name = existing.profile.display_name.clone();
+            }
+            if profile.organization.is_none() {
+                profile.organization = existing.profile.organization.clone();
+            }
+        }
         let (slot_credentials, source_fingerprint) = if harness == HarnessId::Antigravity {
             let live_fp = antigravity_credential_fingerprint(credentials);
             let keep_saved = existing_slot.as_ref().is_some_and(|existing| {
@@ -4796,7 +4772,12 @@ impl AgentAccounts {
         if probes.is_empty() {
             return;
         }
-        let results = futures::future::join_all(probes).await;
+        use futures::StreamExt;
+        const USAGE_PROBE_CONCURRENCY: usize = 4;
+        let results: Vec<_> = futures::stream::iter(probes)
+            .buffer_unordered(USAGE_PROBE_CONCURRENCY)
+            .collect()
+            .await;
         let now = now_ms();
         let mut usage = lock(&self.inner.usage);
         for (key, credentials, result) in results {
@@ -4841,7 +4822,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.cursor_usage(slot).await,
             HarnessId::Grok => self.grok_usage(slot, is_active).await,
             HarnessId::Devin => self.devin_usage(slot).await,
-            HarnessId::Antigravity => self.antigravity_usage(slot).await,
+            HarnessId::Antigravity => self.antigravity_usage(slot, is_active).await,
             HarnessId::Opencode | HarnessId::Pi | HarnessId::Hermes => {
                 self.keyed_usage(harness, slot).await
             }
@@ -6037,6 +6018,18 @@ fn read_antigravity_token_file(home: &Path) -> Option<serde_json::Value> {
     })
 }
 
+fn antigravity_local_email(blob: &serde_json::Value) -> Option<String> {
+    if let Some(email) = str_field(blob, "id_token_email").filter(|e| e.contains('@')) {
+        return Some(email);
+    }
+    blob.pointer("/token/id_token")
+        .or_else(|| blob.get("id_token"))
+        .and_then(|v| v.as_str())
+        .and_then(jwt_claims)
+        .and_then(|claims| str_field(&claims, "email"))
+        .filter(|e| e.contains('@'))
+}
+
 fn antigravity_oauth_token_from_slot(token: &serde_json::Value) -> Option<serde_json::Value> {
     if is_unified_antigravity_token(token) {
         return Some(token.clone());
@@ -6048,7 +6041,7 @@ fn antigravity_oauth_token_from_slot(token: &serde_json::Value) -> Option<serde_
     let expiry = antigravity_token_expiry(token)
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|| "2020-01-01T00:00:00Z".to_string());
-    Some(serde_json::json!({
+    let mut doc = serde_json::json!({
         "token": {
             "access_token": access,
             "token_type": "Bearer",
@@ -6056,7 +6049,14 @@ fn antigravity_oauth_token_from_slot(token: &serde_json::Value) -> Option<serde_
             "expiry": expiry,
         },
         "auth_method": "consumer",
-    }))
+    });
+    if let Some(id_token) = str_field(token, "id_token") {
+        doc["token"]["id_token"] = serde_json::json!(id_token);
+    }
+    if let Some(email) = str_field(token, "id_token_email") {
+        doc["id_token_email"] = serde_json::json!(email);
+    }
+    Some(doc)
 }
 
 fn antigravity_account_key(token: &serde_json::Value) -> Option<String> {
@@ -6073,20 +6073,25 @@ fn antigravity_account_key(token: &serde_json::Value) -> Option<String> {
 
 fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> Option<Detected> {
     let refresh_key = antigravity_account_key(token)?;
-    let normalized_email = email
+    let local_email = email.or_else(|| antigravity_local_email(token));
+    let normalized_email = local_email
         .as_deref()
         .map(str::trim)
         .filter(|e| !e.is_empty())
         .map(str::to_owned);
     let account_key = match normalized_email.as_deref() {
         Some(addr) => format!("google:{}", addr.to_ascii_lowercase()),
-        None => refresh_key,
+        None => refresh_key.clone(),
     };
+    let short_tag = refresh_key
+        .strip_prefix("google:")
+        .map(|h| &h[..h.len().min(6)])
+        .unwrap_or("acct");
     Some(Detected {
         account_key,
         identity_known: normalized_email.is_some(),
         profile: SlotProfile {
-            email: normalized_email.unwrap_or_else(|| "Google account".into()),
+            email: normalized_email.unwrap_or_else(|| format!("Google ({short_tag})")),
             display_name: None,
             organization: None,
             plan: None,
@@ -6902,6 +6907,9 @@ fn usage_error_message(
         ProbeError::NoCredentials {
             why: NoCredentials::Unsupported,
         } => "No usage view for this login".to_string(),
+        ProbeError::NoCredentials {
+            why: NoCredentials::Ineligible,
+        } => "Account needs Google verification".to_string(),
         ProbeError::UntrustedEndpoint => {
             "Usage skipped — this login names a server zeron doesn't recognize".to_string()
         }
@@ -8855,27 +8863,17 @@ mod tests {
 
     #[tokio::test]
     async fn antigravity_cloud_paste_cancel_before_upload_prevents_capture_dispatch() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
-        let entered_userinfo = Arc::new(tokio::sync::Notify::new());
-        let release_userinfo = Arc::new(tokio::sync::Notify::new());
-        let entered_c = entered_userinfo.clone();
-        let release_c = release_userinfo.clone();
+        let userinfo_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = userinfo_hits.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let _ = sock.read(&mut buf).await;
-                entered_c.notify_one();
-                release_c.notified().await;
-                let body = r#"{"email":"cloud@example.com"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.flush().await;
+                hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
 
@@ -8926,25 +8924,33 @@ mod tests {
             },
         );
 
-        let accounts_1 = accounts.clone();
-        let task = tokio::spawn(async move { accounts_1.complete_login(login_id, "code-1").await });
-        entered_userinfo.notified().await;
-
-        // Simulate the exact race where the flow is removed from `flows` (even before any
-        // out-of-lock flag update could occur) AND cancel_login runs during google_email.
         accounts.cancel_login(login_id);
-        release_userinfo.notify_one();
-
-        let err = task
+        let err = accounts
+            .complete_login(login_id, "code-1")
             .await
-            .unwrap()
             .expect_err("cancelled cloud paste login must fail before upload");
-        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("cancel")
+                || err.to_string().to_ascii_lowercase().contains("expired")
+                || err.to_string().to_ascii_lowercase().contains("start again"),
+            "{err}"
+        );
+        assert_eq!(
+            userinfo_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "local-only email resolution must never call google_userinfo"
+        );
         assert_eq!(
             uploads.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "cancelled cloud paste login must never dispatch capture(upload)"
         );
+        for _ in 0..40 {
+            if !paste_home.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
             !paste_home.exists(),
             "captured home must be shredded when cancelled before upload"
@@ -10222,7 +10228,7 @@ sys.exit(0)
             credentials_verified: false,
             source_fingerprint: None,
         };
-        let outcome = accounts.antigravity_usage(&slot).await;
+        let outcome = accounts.antigravity_usage(&slot, false).await;
         assert!(
             !matches!(outcome, Err(ProbeError::Unauthorized { .. })),
             "{outcome:?}"
@@ -13343,5 +13349,83 @@ mod snapshot_watch_tests {
             saved_b.claude_config.as_ref().and_then(|c| c["oauthAccount"]["organizationUuid"].as_str()),
             Some("org-b")
         );
+    }
+
+    #[test]
+    fn snapshot_detected_preserves_saved_plan_when_live_detection_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(AgentAccountsConfig::isolated(dir.path()));
+        let key = "google:ultra@example.com";
+        let id = slot_id_for(HarnessId::Antigravity, key);
+        accounts
+            .write_slot(&Slot {
+                id: id.clone(),
+                harness: HarnessId::Antigravity,
+                account_key: key.to_string(),
+                profile: SlotProfile {
+                    email: "ultra@example.com".to_string(),
+                    display_name: Some("Ultra User".to_string()),
+                    organization: None,
+                    plan: Some("Google AI Ultra".to_string()),
+                    auth_kind: AgentAuthKind::Oauth,
+                },
+                credentials: serde_json::json!({
+                    "access_token": "old-at",
+                    "refresh_token": "rt-1",
+                    "id_token_email": "ultra@example.com",
+                }),
+                claude_config: None,
+                store_key: None,
+                source_fingerprint: None,
+                credentials_verified: true,
+                saved_at: now_ms(),
+                created_at: Some(now_ms()),
+            })
+            .unwrap();
+
+        let detected = Detected {
+            account_key: key.to_string(),
+            profile: SlotProfile {
+                email: "ultra@example.com".to_string(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: Some(serde_json::json!({
+                "access_token": "new-at",
+                "refresh_token": "rt-1",
+                "id_token_email": "ultra@example.com",
+            })),
+            claude_config: None,
+            store_key: None,
+            identity_known: true,
+            credentials_verified: true,
+        };
+        accounts
+            .snapshot_detected(HarnessId::Antigravity, &detected)
+            .unwrap();
+
+        let saved = accounts.read_slot(HarnessId::Antigravity, &id).unwrap();
+        assert_eq!(saved.profile.plan.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(saved.profile.display_name.as_deref(), Some("Ultra User"));
+    }
+
+    #[test]
+    fn ineligible_error_stops_retrying_until_credentials_change() {
+        let now = 1_700_000_000_000_i64;
+        let err = ProbeError::NoCredentials {
+            why: NoCredentials::Ineligible,
+        };
+        assert!(err.backoff() >= Duration::from_secs(24 * 60 * 60));
+
+        let mut entry = UsageEntry::default();
+        entry.record(Err(err.clone()), "creds-a".to_string(), now);
+        assert!(!entry.probe_due("creds-a", now + 60_000));
+        assert!(entry.probe_due("creds-b", now + 60_000));
+
+        let msg = usage_error_message(HarnessId::Antigravity, None, false, &err, &entry, now);
+        assert_eq!(msg, Some("Account needs Google verification".to_string()));
+        assert!(!msg.unwrap().to_ascii_lowercase().contains("retrying"));
     }
 }

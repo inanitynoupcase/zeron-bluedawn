@@ -2563,7 +2563,13 @@ fn forwardable(method: &str) -> bool {
             | methods::WARM_WORKSPACE_SEARCH
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::READ_WORKSPACE_IMAGE
+            | methods::READ_WORKSPACE_BYTES
             | methods::READ_WORKSPACE_FILE
+            | methods::FIND_PEER_FILE
+            | methods::PREVIEW_REWIND
+            | methods::APPLY_REWIND
+            | methods::UNDO_REWIND
+            | methods::GET_REWIND_STATE
             | methods::DELETE_WORKSPACE_ENTRY
             | methods::MOVE_WORKSPACE_ENTRY
             | methods::CREATE_WORKSPACE_ENTRY
@@ -5387,6 +5393,17 @@ impl RpcService for EngineRpc {
                 .map_err(RpcError::from)?;
                 RpcReply::value(&chunk)
             }
+            methods::READ_WORKSPACE_BYTES => {
+                let request: zeron_proto::ReadWorkspaceBytesRequest = parse_params(params)?;
+                let chunk = tokio::time::timeout(
+                    crate::workspace_files::WORKSPACE_FILE_RPC_TIMEOUT,
+                    self.workspace_files.read_bytes(request),
+                )
+                .await
+                .map_err(|_| RpcError::Failed("Workspace file download timed out".into()))?
+                .map_err(RpcError::from)?;
+                RpcReply::value(&chunk)
+            }
             methods::READ_WORKSPACE_FILE => {
                 let request: zeron_proto::ReadWorkspaceFileRequest = parse_params(params)?;
                 let file = tokio::time::timeout(
@@ -5397,6 +5414,60 @@ impl RpcService for EngineRpc {
                 .map_err(|_| RpcError::Failed("workspace file read timed out".into()))?
                 .map_err(RpcError::from)?;
                 RpcReply::value(&file)
+            }
+            methods::FIND_PEER_FILE => {
+                let request: zeron_proto::FindPeerFileRequest = parse_params(params)?;
+                let data_dir = self.repos.data_dir().to_path_buf();
+                let res = tokio::time::timeout(
+                    crate::workspace_files::WORKSPACE_FILE_RPC_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        crate::peer_roots::find_peer_file(
+                            &data_dir,
+                            &request.name,
+                            request.limit,
+                            crate::peer_roots::DEFAULT_SEARCH_DEADLINE,
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| RpcError::Failed("peer file search timed out".into()))?
+                .map_err(|e| RpcError::Failed(format!("peer file search worker failed: {e}")))?
+                .map_err(RpcError::from)?;
+                RpcReply::value(&res)
+            }
+            methods::GET_REWIND_STATE => {
+                let request: zeron_proto::GetRewindStateRequest = parse_params(params)?;
+                let res = self
+                    .doc_host
+                    .get_rewind_state(request)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&res)
+            }
+            methods::PREVIEW_REWIND => {
+                let request: zeron_proto::PreviewRewindRequest = parse_params(params)?;
+                let res = self
+                    .doc_host
+                    .preview_rewind(request)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&res)
+            }
+            methods::APPLY_REWIND => {
+                let request: zeron_proto::ApplyRewindRequest = parse_params(params)?;
+                let res = self
+                    .doc_host
+                    .apply_rewind(request)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&res)
+            }
+            methods::UNDO_REWIND => {
+                let request: zeron_proto::UndoRewindRequest = parse_params(params)?;
+                let res = self
+                    .doc_host
+                    .undo_rewind(request)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&res)
             }
             methods::DELETE_WORKSPACE_ENTRY => {
                 let request: zeron_proto::DeleteWorkspaceEntryRequest = parse_params(params)?;
@@ -6851,6 +6922,7 @@ mod tests {
         assert!(forwardable(methods::SEARCH_WORKSPACE_FILES));
         assert!(forwardable(methods::READ_WORKSPACE_FILE));
         assert!(forwardable(methods::READ_WORKSPACE_IMAGE));
+        assert!(forwardable(methods::READ_WORKSPACE_BYTES));
         assert!(forwardable(methods::DELETE_WORKSPACE_ENTRY));
         assert!(forwardable(methods::MOVE_WORKSPACE_ENTRY));
         assert!(forwardable(methods::CREATE_WORKSPACE_ENTRY));

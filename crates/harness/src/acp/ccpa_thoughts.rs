@@ -39,7 +39,7 @@ impl ThoughtsProxy {
     pub(crate) async fn start(
         run_env: &BTreeMap<String, String>,
     ) -> std::io::Result<Option<Self>> {
-        if is_disabled(run_env) {
+        if !is_enabled(run_env) {
             return Ok(None);
         }
         let fixed_upstream = configured_upstream(run_env);
@@ -123,14 +123,14 @@ impl ProxyState {
     }
 }
 
-fn is_disabled(run_env: &BTreeMap<String, String>) -> bool {
+fn is_enabled(run_env: &BTreeMap<String, String>) -> bool {
     let val = run_env
         .get(DISABLE_PROXY_ENV)
         .cloned()
         .or_else(|| std::env::var(DISABLE_PROXY_ENV).ok());
     matches!(
         val.as_deref().map(str::trim),
-        Some("0" | "false" | "FALSE" | "off" | "OFF")
+        Some("1" | "true" | "TRUE" | "on" | "ON")
     )
 }
 
@@ -900,6 +900,21 @@ mod tests {
         let mut resp = String::new();
         sock.read_to_string(&mut resp).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
+    }
+
+    #[tokio::test]
+    async fn disabled_by_default_and_enabled_only_when_opted_in() {
+        let empty = BTreeMap::new();
+        assert!(!is_enabled(&empty));
+        assert!(ThoughtsProxy::start(&empty).await.unwrap().is_none());
+
+        let mut opted_out = BTreeMap::new();
+        opted_out.insert(DISABLE_PROXY_ENV.to_owned(), "0".to_owned());
+        assert!(!is_enabled(&opted_out));
+
+        let mut opted_in = BTreeMap::new();
+        opted_in.insert(DISABLE_PROXY_ENV.to_owned(), "1".to_owned());
+        assert!(is_enabled(&opted_in));
     }
 
     #[tokio::test]

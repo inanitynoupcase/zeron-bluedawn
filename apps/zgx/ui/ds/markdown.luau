@@ -30,6 +30,7 @@ export type Props = {
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	code_link: ((text: string) -> string?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	window: { key: string, view: Ref, offset: State<number>, live: (() -> boolean)?, at_end: State<boolean>?, row: Ref? }?,
@@ -304,6 +305,7 @@ type Ctx = {
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	code_link: ((text: string) -> string?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
@@ -714,6 +716,28 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			span.padding = { 4, 1 }
 			span.radius = ui.raw(4.5, "Zeron's inline code corner")
 			span.text_size = inline
+			if not r.a and ctx and ctx.code_link and ctx.open then
+				local target = ctx.code_link(r.x)
+				if target ~= nil then
+					local open = ctx.open
+					local asked = ctx.link_menu
+					span.hover = { underline = true, color = "$accent" }
+					span.href = target
+					span.on_click = function(): boolean
+						open(target)
+						return true
+					end
+					span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
+						local own = if asked then asked(target) else nil
+						if own ~= nil then
+							return own
+						end
+						return Links.other(target, function()
+							open(target)
+						end)
+					end)
+				end
+			end
 		end
 		local pending = r.a == PENDING_LINK
 		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a) else nil
@@ -1653,8 +1677,8 @@ end
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
+	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.code_link or props.attached or props.task or props.pictures or props.small
+		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, code_link = props.code_link, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
 		else nil
 	if type(text) == "function" then
 		ctx = ctx or { tasks = {} }

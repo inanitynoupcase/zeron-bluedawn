@@ -282,6 +282,46 @@ async fn the_hooks_account_runs_the_chat_when_nothing_pinned_it_yet() {
 }
 
 #[tokio::test]
+async fn switching_the_antigravity_login_replaces_its_parked_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let home = cfg.antigravity_home.clone().unwrap();
+    let token_path = zeron_harness::acp::antigravity_oauth_token_file(&home);
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    let accounts = AgentAccounts::new(cfg);
+    let env = PinRunEnvironment(accounts);
+
+    assert_eq!(env.credential(HarnessId::Antigravity, Some("c1")).await, None);
+
+    let acct_a = serde_json::json!({
+        "token": { "access_token": "at-a1", "refresh_token": "1//rt-a", "expiry": "2099-01-01T00:00:00Z" },
+        "auth_method": "consumer"
+    });
+    std::fs::write(&token_path, acct_a.to_string()).unwrap();
+    let cred_a = env.credential(HarnessId::Antigravity, Some("c1")).await.expect("acct a key");
+    assert!(cred_a.starts_with("google:"));
+
+    let acct_a_refreshed = serde_json::json!({
+        "token": { "access_token": "at-a2", "refresh_token": "1//rt-a", "expiry": "2099-02-01T00:00:00Z" },
+        "auth_method": "consumer"
+    });
+    std::fs::write(&token_path, acct_a_refreshed.to_string()).unwrap();
+    assert_eq!(
+        env.credential(HarnessId::Antigravity, Some("c1")).await,
+        Some(cred_a.clone()),
+        "access token refresh keeps the same account key"
+    );
+
+    let acct_b = serde_json::json!({
+        "token": { "access_token": "at-b1", "refresh_token": "1//rt-b", "expiry": "2099-01-01T00:00:00Z" },
+        "auth_method": "consumer"
+    });
+    std::fs::write(&token_path, acct_b.to_string()).unwrap();
+    let cred_b = env.credential(HarnessId::Antigravity, Some("c1")).await.expect("acct b key");
+    assert_ne!(cred_a, cred_b, "switching account must change credential so parked sessions restart");
+}
+
+#[tokio::test]
 async fn only_oauth_logins_of_a_harness_with_a_mechanism_can_be_pinned() {
     let d = device();
     assert_eq!(d.accounts.pin_mechanism(&row(&d.saved, AgentAuthKind::Oauth)), Some("env"));

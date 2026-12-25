@@ -908,6 +908,14 @@ struct Open {
     builds: bool,
 }
 
+pub fn any_running() -> bool {
+    CHATS.with(|c| {
+        c.sessions.borrow().values().any(|s| {
+            matches!(s["status"].as_str(), Some("working" | "awaitingInput")) && !stale(&s["updatedAt"])
+        })
+    })
+}
+
 pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let chats = CHATS.with(Rc::clone);
     chats.catalog.borrow_mut().push(host.shared("chat.catalog", chats.catalog_value()));
@@ -1139,6 +1147,105 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         { let allowed = crate::plugins::preview::refuse("chat.queue_finish"); async move { allowed?; v.finish_edit(args).await.map(|_| Value::Nil).map_err(String::from) } }
     });
     host.async_action("chat.refs", move |args| async move { refs(args).await.map_err(String::from) });
+    host.async_action("chat.rewind_state", move |args| async move {
+        let chat = args.field("chat").map(text).unwrap_or_else(|| text(&args));
+        if chat.is_empty() {
+            return Err("missing chat".to_owned());
+        }
+        rewind_rpc("GetRewindState", &chat, json!({ "chatId": chat })).await
+    });
+    host.async_action("chat.rewind_preview", move |args| async move {
+        let chat = args.field("chat").map(text).unwrap_or_default();
+        let entry = args.field("entry").map(text).unwrap_or_default();
+        if chat.is_empty() || entry.is_empty() {
+            return Err("missing chat or entry".to_owned());
+        }
+        rewind_rpc(
+            "PreviewRewind",
+            &chat,
+            json!({ "chatId": chat, "targetEntryId": entry }),
+        )
+        .await
+    });
+    host.async_action("chat.rewind_apply", move |args| {
+        let allowed = crate::plugins::preview::refuse("chat.rewind_apply");
+        async move {
+            allowed?;
+            let chat = args.field("chat").map(text).unwrap_or_default();
+            let entry = args.field("entry").map(text).unwrap_or_default();
+            let head = args.field("head").map(text).unwrap_or_default();
+            let epoch = args
+                .field("epoch")
+                .and_then(|v| match v {
+                    Value::Num(n) if n.is_finite() && *n >= 0.0 => Some(*n as u64),
+                    _ => None,
+                })
+                .ok_or_else(|| "missing epoch".to_owned())?;
+            let token = args.field("token").map(text).unwrap_or_default();
+            let op_id = args.field("op_id").map(text).unwrap_or_default();
+            let revert_paths = value_string_list(args.field("revert_paths"));
+            if chat.is_empty() || entry.is_empty() || token.is_empty() || op_id.is_empty() {
+                return Err("missing rewind arguments".to_owned());
+            }
+            rewind_rpc(
+                "ApplyRewind",
+                &chat,
+                json!({
+                    "chatId": chat,
+                    "targetEntryId": entry,
+                    "expectedHeadEntryId": head,
+                    "expectedRewindEpoch": epoch,
+                    "previewToken": token,
+                    "revertPaths": revert_paths,
+                    "opId": op_id,
+                }),
+            )
+            .await
+        }
+    });
+    host.async_action("chat.rewind_undo", move |args| {
+        let allowed = crate::plugins::preview::refuse("chat.rewind_undo");
+        async move {
+            allowed?;
+            let chat = args.field("chat").map(text).unwrap_or_default();
+            let op_id = args.field("op_id").map(text).unwrap_or_default();
+            if chat.is_empty() || op_id.is_empty() {
+                return Err("missing chat or op_id".to_owned());
+            }
+            rewind_rpc(
+                "UndoRewind",
+                &chat,
+                json!({ "chatId": chat, "opId": op_id }),
+            )
+            .await
+        }
+    });
+}
+
+fn value_string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::List(items)) => items
+            .iter()
+            .map(text)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn rewind_rpc(method: &str, chat_id: &str, mut params: Json) -> Result<Value, String> {
+    let target = CHATS.with(|c| {
+        c.chat(chat_id)
+            .and_then(|chat| c.send_target(chat_id, &chat))
+    });
+    if let Some(device) = target {
+        params["targetDeviceId"] = Json::from(device);
+    }
+    let reply = engine::get()
+        .call(method, params)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json_value(reply))
 }
 
 fn blob_ref(chat: Option<&str>, doc: &str) -> String {
@@ -6098,29 +6205,53 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
             Some(Value::record(fields))
         }
         "system" => {
-            let part = entry["parts"]
+            if let Some(part) = entry["parts"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|p| p["kind"].as_str() == Some("switch"))?;
-            let side = |name: &str, harness: &str| {
-                let mark = part[harness].as_str().and_then(switch_mark);
-                (
-                    Value::from(single_line(part[name].as_str().unwrap_or_default()).as_str()),
-                    mark.map_or(Value::Nil, |m| Value::from(m.as_str())),
-                )
-            };
-            let (from, from_mark) = side("from", "fromHarness");
-            let (to, to_mark) = side("to", "toHarness");
-            Some(Value::record([
-                ("id", Value::from(id)),
-                ("role", Value::from("switch")),
-                ("text", Value::from("")),
-                ("from", from),
-                ("to", to),
-                ("from_mark", from_mark),
-                ("to_mark", to_mark),
-            ]))
+                .find(|p| p["kind"].as_str() == Some("switch"))
+            {
+                let side = |name: &str, harness: &str| {
+                    let mark = part[harness].as_str().and_then(switch_mark);
+                    (
+                        Value::from(single_line(part[name].as_str().unwrap_or_default()).as_str()),
+                        mark.map_or(Value::Nil, |m| Value::from(m.as_str())),
+                    )
+                };
+                let (from, from_mark) = side("from", "fromHarness");
+                let (to, to_mark) = side("to", "toHarness");
+                return Some(Value::record([
+                    ("id", Value::from(id)),
+                    ("role", Value::from("switch")),
+                    ("text", Value::from("")),
+                    ("from", from),
+                    ("to", to),
+                    ("from_mark", from_mark),
+                    ("to_mark", to_mark),
+                ]));
+            }
+            if id.starts_with("rewind-") {
+                let raw = entry["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["kind"].as_str() == Some("text"))
+                    .and_then(|p| p["text"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Conversation rewound");
+                let label = single_line(raw);
+                let mut fields = vec![
+                    ("id", Value::from(id)),
+                    ("role", Value::from("rewind")),
+                    ("text", Value::from(label.as_str())),
+                ];
+                let created = entry["createdAt"].as_f64().unwrap_or(0.) / 1000.;
+                if let Some(at) = stamp(created as i64) {
+                    fields.push(("at", Value::from(at.as_str())));
+                }
+                return Some(Value::record(fields));
+            }
+            None
         }
         _ => None,
     }

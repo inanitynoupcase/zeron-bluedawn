@@ -246,7 +246,7 @@ function M.step_tab(by: number): boolean
 	end
 	local s = state.of(k)
 	local n = #s.tabs
-	if n == 0 then
+	if n <= 1 then
 		return false
 	end
 	local at = 0
@@ -341,9 +341,18 @@ local CONTROL = ds.island.metrics().control
 local read = control.value :: (v: any) -> any
 local base_name = require("@app/screens/files/paths").base_name
 
-function M.tab_with_file(key: string, path: string, except: string?): string?
+export type FileScope = { device: string?, space: string?, root: string?, foreign: boolean? }
+
+local function same_scope(t: Tab, scope: FileScope?): boolean
+	if not scope or not scope.foreign then
+		return not t.foreign
+	end
+	return t.foreign == true and t.device == scope.device and t.space == scope.space and t.root == scope.root
+end
+
+function M.tab_with_file(key: string, path: string, except: string?, scope: FileScope?): string?
 	for _, t in state.of(key).tabs do
-		if t.kind == "files" and t.id ~= except then
+		if t.kind == "files" and t.id ~= except and same_scope(t, scope) then
 			local shown = Files.tab_file(t.id)
 			if (shown or t.path) == path then
 				return t.id
@@ -365,13 +374,43 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	if other then
 		state.activate(k, other)
 		shown = other
-	elseif active and active.kind == "files" and Files.show_in_tab(active.id, path) then
+	elseif active and active.kind == "files" and not active.foreign and Files.show_in_tab(active.id, path) then
 		shown = active.id
 	else
 		shown = state.open(k, "files", { path = path })
 	end
 	if at ~= nil and Files.show_line then
 		Files.show_line(shown, path, at)
+	end
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
+function M.open_foreign_file(session: any, ref: { device: string, device_name: string?, space: string?, root: string?, path: string }, project: any?, at: any?)
+	local k = state.key(session, project)
+	if not k then
+		return
+	end
+	local scope: FileScope = { device = ref.device, space = ref.space, root = ref.root, foreign = true }
+	local other = M.tab_with_file(k, ref.path, nil, scope)
+	local shown: string
+	if other then
+		state.activate(k, other)
+		shown = other
+	else
+		shown = state.open(k, "files", {
+			path = ref.path,
+			device = ref.device,
+			device_name = ref.device_name,
+			space = ref.space,
+			root = ref.root,
+			foreign = true,
+		})
+	end
+	if at ~= nil and Files.show_line then
+		Files.show_line(shown, ref.path, at)
 	end
 	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
 	if set_files then
@@ -1134,14 +1173,23 @@ M.Panel = ui.component(function(props: Props): Node
 			}
 		end
 		if tab.kind == "files" then
+			local scope: FileScope? = if tab.foreign
+				then { device = tab.device, space = tab.space, root = tab.root, foreign = true }
+				else nil
 			return Files.Tab {
 				project = project,
 				session = session,
 				view = tab.id,
 				initial = tab.path,
+				foreign_target = if tab.foreign and tab.device
+					then { device = tab.device, device_name = tab.device_name, space = tab.space, root = tab.root }
+					else nil,
+				on_open_foreign = function(ref: any)
+					M.open_foreign_file(read(session), ref, read(project))
+				end,
 				escape_hint = ui.t("panel.escape_hint"):get(),
 				open_elsewhere = function(path: string): boolean
-					local other = M.tab_with_file(k, path, tab.id)
+					local other = M.tab_with_file(k, path, tab.id, scope)
 					if other then
 						state.activate(k, other)
 						return true
@@ -1149,9 +1197,18 @@ M.Panel = ui.component(function(props: Props): Node
 					return false
 				end,
 				on_open_in_new_tab = function(path: string)
-					local other = M.tab_with_file(k, path)
+					local other = M.tab_with_file(k, path, nil, scope)
 					if other then
 						state.activate(k, other)
+					elseif scope then
+						state.open(k, "files", {
+							path = path,
+							device = tab.device,
+							device_name = tab.device_name,
+							space = tab.space,
+							root = tab.root,
+							foreign = true,
+						})
 					else
 						state.open(k, "files", { path = path })
 					end

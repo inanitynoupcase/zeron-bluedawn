@@ -276,14 +276,34 @@ pub async fn fetch_latest_on(edge_url: &str, channel: Channel) -> anyhow::Result
 async fn fetch_latest_from(base: &str) -> anyhow::Result<Manifest> {
     let client = http_client()?;
     let manifest_url = format!("{base}/manifest.json");
+    let custom_pubkey = custom_update_pubkey();
+    let strict_manifest = is_custom_build();
     match fetch_release_metadata(&client, &manifest_url).await {
         Ok(response) if response.status.is_success() => {
+            if let Some(pubkey) = custom_pubkey {
+                let sig_url = format!("{manifest_url}.sig");
+                let sig_resp = fetch_release_metadata(&client, &sig_url)
+                    .await
+                    .context("fetching manifest.json.sig")?;
+                anyhow::ensure!(
+                    sig_resp.status.is_success(),
+                    "fetching manifest.json.sig: HTTP {}",
+                    sig_resp.status
+                );
+                verify_manifest_signature(&response.body, &sig_resp.body, pubkey)?;
+            }
             let manifest: Manifest =
                 serde_json::from_slice(&response.body).context("parsing manifest.json")?;
             if manifest.version.trim().is_empty() {
                 bail!("manifest.json has an empty version");
             }
             return Ok(manifest);
+        }
+        Ok(response) if strict_manifest => {
+            bail!("fetching manifest.json: HTTP {}", response.status);
+        }
+        Err(err) if strict_manifest => {
+            return Err(err).context("fetching manifest.json");
         }
         Ok(response) => {
             tracing::debug!(status = %response.status, "manifest.json unavailable; trying latest.txt")
@@ -416,21 +436,230 @@ fn validate_release_override(value: &str) -> anyhow::Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+pub fn custom_releases_url() -> Option<&'static str> {
+    option_env!("ZERON_CUSTOM_RELEASES_URL")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn custom_update_pubkey() -> Option<&'static str> {
+    option_env!("ZERON_UPDATE_PUBKEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn is_custom_build() -> bool {
+    custom_releases_url().is_some() || custom_update_pubkey().is_some()
+}
+
+fn is_upstream_feed_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Ok(parsed) = reqwest::Url::parse(&lower) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("");
+    let path = parsed.path();
+    matches!(host, "zeron.sh" | "edge.zeron.sh")
+        || host.ends_with(".zeron.sh")
+        || (host == "github.com" && path.starts_with("/zeronsh/"))
+}
+
+pub fn latest_release_page() -> &'static str {
+    if is_custom_build() {
+        "https://zeron.bluedawn.cloud"
+    } else {
+        LATEST_RELEASE_PAGE
+    }
+}
+
+fn find_ssh_keygen() -> anyhow::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let candidate = sys_root.join(r"System32\OpenSSH\ssh-keygen.exe");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let p = dir.join("ssh-keygen.exe");
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
+        bail!("OpenSSH ssh-keygen.exe is required to verify update signatures");
+    }
+    #[cfg(not(windows))]
+    {
+        let sys = Path::new("/usr/bin/ssh-keygen");
+        if sys.is_file() {
+            return Ok(sys.to_path_buf());
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let p = dir.join("ssh-keygen");
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
+        bail!("ssh-keygen is required to verify update signatures");
+    }
+}
+
+pub(crate) fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    pubkey: &str,
+) -> anyhow::Result<()> {
+    let pubkey = pubkey.trim();
+    anyhow::ensure!(
+        !pubkey.is_empty() && !pubkey.contains(['\r', '\n']),
+        "invalid embedded update public key"
+    );
+    anyhow::ensure!(!sig_bytes.is_empty(), "manifest signature is empty");
+    let keygen = find_ssh_keygen()?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".zeron-sig-")
+        .tempdir()
+        .context("creating temporary signature verification directory")?;
+    let signers = tmp.path().join("allowed_signers");
+    let sig_path = tmp.path().join("manifest.json.sig");
+    let msg_path = tmp.path().join("manifest.json");
+    std::fs::write(
+        &signers,
+        format!("zeron-update namespaces=\"zeron-update\" {pubkey}\n"),
+    )
+    .context("writing allowed_signers")?;
+    std::fs::write(&sig_path, sig_bytes).context("writing manifest signature")?;
+    std::fs::write(&msg_path, manifest_bytes).context("writing manifest bytes for verification")?;
+    let msg_file = std::fs::File::open(&msg_path).context("opening manifest bytes")?;
+    let mut cmd = std::process::Command::new(keygen);
+    cmd.args([
+        "-Y",
+        "verify",
+        "-f",
+    ])
+    .arg(&signers)
+    .args(["-I", "zeron-update", "-n", "zeron-update", "-s"])
+    .arg(&sig_path)
+    .stdin(std::process::Stdio::from(msg_file))
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().context("running ssh-keygen -Y verify")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waiting for ssh-keygen")? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("manifest signature verification timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(err_pipe) = child.stderr.take() {
+            use std::io::Read as _;
+            let _ = err_pipe.take(1024).read_to_string(&mut stderr);
+        }
+        bail!(
+            "manifest signature verification failed ({status}): {}",
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+fn validate_required_sha256<'a>(manifest: &'a Manifest, file: &str) -> anyhow::Result<&'a str> {
+    let expected = manifest
+        .files
+        .get(file)
+        .and_then(|meta| meta.sha256.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("release manifest is missing required sha256 for {file}"))?;
+    anyhow::ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid SHA-256 checksum for {file}"
+    );
+    Ok(expected)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_bundle_release_url() -> anyhow::Result<Option<String>> {
+    let InstallKind::MacApp { bundle } = detect_install() else {
+        return Ok(None);
+    };
+    let path = bundle.join("Contents/Resources/zeron-update.json");
+    if !is_real_file(&path) {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct FeedConfig {
+        releases_url: String,
+    }
+    let cfg: FeedConfig = serde_json::from_slice(&std::fs::read(&path)?)
+        .context("reading macOS update configuration")?;
+    validate_release_override(&cfg.releases_url).map(Some)
+}
+
+fn release_base_with(
+    edge_url: &str,
+    env_override: Option<&str>,
+    file_url: Option<&str>,
+    custom_default: Option<&str>,
+    custom_pubkey: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(url) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_release_override(url);
+    }
+    let custom_build = custom_default.is_some() || custom_pubkey.is_some();
+    if let Some(url) = file_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !(custom_build && is_upstream_feed_url(url)) {
+            return validate_release_override(url);
+        }
+        tracing::warn!(url, "ignoring upstream zeron-update.json on custom build");
+    }
+    if let Some(url) = custom_default.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_release_override(url);
+    }
+    if custom_pubkey.is_some() {
+        bail!("custom build has no configured release feed URL");
+    }
+    Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
+}
+
 pub const RELEASES_PAGE: &str = "https://github.com/zeronsh/zeron/releases";
 
 pub const LATEST_RELEASE_PAGE: &str = "https://github.com/zeronsh/zeron/releases/latest";
 
 fn release_base(edge_url: &str) -> anyhow::Result<String> {
-    if let Ok(url) = std::env::var("ZERON_RELEASES_URL")
-        && !url.trim().is_empty()
-    {
-        return validate_release_override(&url);
-    }
+    let env_override = std::env::var("ZERON_RELEASES_URL").ok();
     #[cfg(windows)]
-    if let Some(url) = windows::release_url()? {
-        return Ok(url.trim_end_matches('/').to_owned());
-    }
-    Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
+    let file_url = windows::release_url()?;
+    #[cfg(target_os = "macos")]
+    let file_url = mac_bundle_release_url()?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let file_url: Option<String> = None;
+    release_base_with(
+        edge_url,
+        env_override.as_deref(),
+        file_url.as_deref(),
+        custom_releases_url(),
+        custom_update_pubkey(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2008,7 +2237,11 @@ pub(crate) async fn download_release_file_from(
     dest: &Path,
 ) -> anyhow::Result<()> {
     let url = format!("{base}/{file}");
-    let expected = manifest.files.get(file).and_then(|m| m.sha256.as_deref());
+    let expected = if is_custom_build() {
+        Some(validate_required_sha256(manifest, file)?)
+    } else {
+        manifest.files.get(file).and_then(|m| m.sha256.as_deref())
+    };
     if expected.is_none() {
         tracing::warn!(
             file,
@@ -2891,8 +3124,8 @@ fn auto_update_enabled() -> bool {
 
 pub fn desktop_auto_update_enabled() -> bool {
     std::env::var("ZERON_AUTO_UPDATE")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 pub type QuiescentCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -6072,5 +6305,119 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_release_base_never_falls_back_to_edge_and_ignores_upstream_file() {
+        assert_eq!(
+            release_base_with(
+                "https://edge.zeron.sh",
+                None,
+                None,
+                Some("https://zeron.bluedawn.cloud/win/"),
+                Some("ssh-ed25519 AAAA test"),
+            )
+            .unwrap(),
+            "https://zeron.bluedawn.cloud/win"
+        );
+        assert_eq!(
+            release_base_with(
+                "https://edge.zeron.sh",
+                None,
+                Some("https://zeron.sh/releases"),
+                Some("https://zeron.bluedawn.cloud/win"),
+                Some("ssh-ed25519 AAAA test"),
+            )
+            .unwrap(),
+            "https://zeron.bluedawn.cloud/win"
+        );
+        assert_eq!(
+            release_base_with(
+                "https://edge.zeron.sh",
+                None,
+                Some("https://github.com/zeronsh/zeron/releases/latest/download"),
+                Some("https://zeron.bluedawn.cloud/mac"),
+                None,
+            )
+            .unwrap(),
+            "https://zeron.bluedawn.cloud/mac"
+        );
+        assert!(
+            release_base_with(
+                "https://edge.zeron.sh",
+                None,
+                None,
+                None,
+                Some("ssh-ed25519 AAAA test"),
+            )
+            .is_err(),
+            "custom build with pubkey but no URL must fail closed"
+        );
+        assert_eq!(
+            release_base_with("https://edge.zeron.sh", None, None, None, None).unwrap(),
+            "https://edge.zeron.sh/releases"
+        );
+    }
+
+    #[test]
+    fn validate_required_sha256_rejects_missing_or_malformed() {
+        let mut manifest = Manifest {
+            version: "0.3.39.2".into(),
+            ..Manifest::default()
+        };
+        assert!(validate_required_sha256(&manifest, "app.zip").is_err());
+        manifest.files.insert(
+            "app.zip".into(),
+            FileMeta {
+                sha256: Some("short".into()),
+            },
+        );
+        assert!(validate_required_sha256(&manifest, "app.zip").is_err());
+        let valid = "a".repeat(64);
+        manifest.files.insert(
+            "app.zip".into(),
+            FileMeta {
+                sha256: Some(valid.clone()),
+            },
+        );
+        assert_eq!(validate_required_sha256(&manifest, "app.zip").unwrap(), valid);
+    }
+
+    #[test]
+    fn verify_manifest_signature_accepts_valid_and_rejects_tampered_or_wrong_key() {
+        let Ok(keygen) = find_ssh_keygen() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let make_key = |name: &str| {
+            let key = dir.path().join(name);
+            let status = std::process::Command::new(&keygen)
+                .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+                .arg(&key)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let pubkey = std::fs::read_to_string(dir.path().join(format!("{name}.pub"))).unwrap();
+            (key, pubkey)
+        };
+        let (key1, pub1) = make_key("k1");
+        let (_key2, pub2) = make_key("k2");
+        let manifest_path = dir.path().join("manifest.json");
+        let manifest_bytes = br#"{"version":"0.3.39.2","files":{}}"#;
+        std::fs::write(&manifest_path, manifest_bytes).unwrap();
+        let sign_status = std::process::Command::new(&keygen)
+            .args(["-Y", "sign", "-f"])
+            .arg(&key1)
+            .args(["-n", "zeron-update"])
+            .arg(&manifest_path)
+            .status()
+            .unwrap();
+        assert!(sign_status.success());
+        let sig_bytes = std::fs::read(dir.path().join("manifest.json.sig")).unwrap();
+        verify_manifest_signature(manifest_bytes, &sig_bytes, &pub1).unwrap();
+        let mut tampered = manifest_bytes.to_vec();
+        tampered[15] = b'3';
+        assert!(verify_manifest_signature(&tampered, &sig_bytes, &pub1).is_err());
+        assert!(verify_manifest_signature(manifest_bytes, &sig_bytes, &pub2).is_err());
     }
 }

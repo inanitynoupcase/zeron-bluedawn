@@ -123,7 +123,7 @@ test("a reply's file links and a prompt's mention open in the session's panel", 
 	expect(calls).to_contain("open_file:s2:src/parse.rs")
 	expect(calls).to_contain("open_file:s2:src/main.rs")
 	expect(calls).to_contain("open_file:s2:src/chat.rs")
-	expect(calls).never.to_contain("hosts.conf")
+	expect(calls).to_contain("open_file:s2:/etc/hosts.conf")
 	expect(app:has('role:link "https://github.com/zeronsh/example/pull/1"')).to_be(true)
 	expect(app:has('role:link "https://github.com/zeronsh/example/pull/1."')).to_be(false)
 	local _, before = string.gsub(app:state("calls"), "open:s1", "")
@@ -131,5 +131,104 @@ test("a reply's file links and a prompt's mention open in the session's panel", 
 	app:frames(20)
 	local _, after = string.gsub(app:state("calls"), "open:s1", "")
 	expect(after).to_be(before + 1)
+	expect(app:error()).to_be(nil)
+end)
+
+test("windows file:// and drive paths resolve case-insensitively inside a windows project root", function()
+	local function at_win(target: string): string?
+		local r = links.resolve(target, "D:\\zeron")
+		if not r then
+			return nil
+		end
+		return `{r.path}|{r.line or "-"}|{r.end_line or "-"}|{if r.outside then "outside" else "in"}`
+	end
+	expect(at_win("file:///d:/zeron/crates/voice/src/cloud.rs#L12-L20")).to_be("crates/voice/src/cloud.rs|12|20|in")
+	expect(at_win("file:///D:/zeron/README.md")).to_be("README.md|-|-|in")
+	expect(at_win("D:\\zeron\\apps\\zgx\\ui\\screens\\settings\\voice.luau:42")).to_be("apps/zgx/ui/screens/settings/voice.luau|42|-|in")
+	expect(at_win("file:///C:/Users/Administrator/.codex/auth.json")).to_be("C:/Users/Administrator/.codex/auth.json|-|-|outside")
+end)
+
+test("windows verbatim root, backslashes, leading ./ and code_link work", function()
+	local function at_root(target: string, root: string): string?
+		local r = links.resolve(target, root)
+		if not r then
+			return nil
+		end
+		return `{r.path}|{r.line or "-"}|{r.end_line or "-"}|{if r.outside then "outside" else "in"}`
+	end
+	expect(at_root("file:///D:\\zeron\\foo.py", "\\\\?\\D:\\zeron")).to_be("foo.py|-|-|in")
+	expect(at_root("./README.md", "\\\\?\\D:\\zeron")).to_be("README.md|-|-|in")
+	expect(at_root(".\\scripts\\foo.py", "\\\\?\\D:\\zeron")).to_be("scripts/foo.py|-|-|in")
+	expect(at_root("scripts\\foo.py", "D:\\zeron")).to_be("scripts/foo.py|-|-|in")
+	expect(at_root("src/./lib.rs", "D:\\zeron")).to_be(nil)
+
+	expect(links.code_link("README.md", "D:\\zeron")).to_be("README.md")
+	expect(links.code_link("scripts/foo.py:12", "D:\\zeron")).to_be("scripts/foo.py:12")
+	expect(links.code_link("D:\\zeron\\plan.md", "D:\\zeron")).to_be("D:\\zeron\\plan.md")
+	expect(links.code_link("C:\\Users\\Administrator\\.gemini\\plan.md", "D:\\zeron")).to_be("C:\\Users\\Administrator\\.gemini\\plan.md")
+	expect(links.code_link("panel.open_file", "D:\\zeron")).to_be(nil)
+	expect(links.code_link("ui.popover", "D:\\zeron")).to_be(nil)
+	expect(links.code_link("v0.3.33", "D:\\zeron")).to_be(nil)
+	expect(links.code_link("foo bar.md", "D:\\zeron")).to_be(nil)
+end)
+
+test("outside windows file:// links from tgdashboard session resolve cleanly", function()
+	local root = "D:\\tgdashboard"
+	local cases = {
+		{
+			target = "file:///C:/Users/Administrator/.gemini/antigravity-acp/brain/069b118a-44b7-41ce-abc9-e433cb6c45fe/previews/v3_r2_compare/cmp_bingx_en.png",
+			want = "C:/Users/Administrator/.gemini/antigravity-acp/brain/069b118a-44b7-41ce-abc9-e433cb6c45fe/previews/v3_r2_compare/cmp_bingx_en.png|-|-|outside",
+		},
+		{
+			target = "file:///C:/Users/Administrator/.gemini/antigravity-acp/brain/069b118a-44b7-41ce-abc9-e433cb6c45fe/scratch/media_cards_v3.py",
+			want = "C:/Users/Administrator/.gemini/antigravity-acp/brain/069b118a-44b7-41ce-abc9-e433cb6c45fe/scratch/media_cards_v3.py|-|-|outside",
+		},
+		{
+			target = "file:///C:/Users/Administrator/.gemini/antigravity/brain/069b118a-44b7-41ce-abc9-e433cb6c45fe/resource_previews.md#L101-L141",
+			want = "C:/Users/Administrator/.gemini/antigravity/brain/069b118a-44b7-41ce-abc9-e433cb6c45fe/resource_previews.md|101|141|outside",
+		},
+	}
+	for _, c in cases do
+		local r = links.resolve(c.target, root)
+		expect(r).never.to_be(nil)
+		local got = `{(r :: any).path}|{(r :: any).line or "-"}|{(r :: any).end_line or "-"}|{if (r :: any).outside then "outside" else "in"}`
+		expect(got).to_be(c.want)
+	end
+end)
+
+test("outside file link context menu shows Open, Reveal, and Copy path on local device", function()
+	local app = mount("chat_fixture.luau")
+	app:resize(900, 700)
+	app:command("go_s2")
+	app:frames(30)
+	app:command("set_links")
+	app:command("link_turn")
+	app:frames(30)
+
+	local function rows(): { string }
+		local out = {}
+		local text = app:tree()
+		if app:has("role:menu") then
+			text ..= "\n" .. app:tree("role:menu")
+		end
+		for line in string.gmatch(text, "[^\n]+") do
+			if string.find(line, " menuitem ", 1, true) and not string.find(line, "hidden", 1, true) then
+				table.insert(out, line)
+			end
+		end
+		return out
+	end
+
+	app:right_click('role:link "this one"')
+	for _ = 1, 40 do
+		if #rows() > 0 then
+			break
+		end
+		app:wait("#no-such-node", { timeout_ms = 50 })
+	end
+	local menu_text = table.concat(rows(), "\n")
+	expect(menu_text).to_contain('menuitem "Open"')
+	expect(menu_text).to_contain('menuitem "Reveal in ')
+	expect(menu_text).to_contain('menuitem "Copy path"')
 	expect(app:error()).to_be(nil)
 end)

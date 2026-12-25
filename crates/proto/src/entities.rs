@@ -978,6 +978,32 @@ pub struct WorkspaceImageChunk {
     pub done: bool,
 }
 
+pub const MAX_WORKSPACE_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+pub const WORKSPACE_DOWNLOAD_CHUNK_BYTES: usize = 384 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadWorkspaceBytesRequest {
+    #[serde(flatten)]
+    pub target: WorkspaceTarget,
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBytesChunk {
+    pub checkout_id: String,
+    pub revision: String,
+    pub data: String,
+    pub next_offset: u64,
+    pub size: u64,
+    pub done: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceFileText {
@@ -1123,6 +1149,175 @@ pub enum WorkspaceFileChangeKind {
     Modified,
     Removed,
     Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindPeerFileRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerFileMatch {
+    pub root_id: String,
+    pub root_label: String,
+    pub root_path: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindPeerFileResponse {
+    pub configured: bool,
+    pub complete: bool,
+    pub matches: Vec<PeerFileMatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RewindCoverage {
+    Full,
+    Partial,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RewindFileAction {
+    Restore,
+    Delete,
+    Recreate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RewindFileStatus {
+    Clean,
+    Conflict,
+    Unsupported,
+    Overlap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindFileCandidate {
+    pub path: String,
+    pub action: RewindFileAction,
+    pub status: RewindFileStatus,
+    pub default_selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindSkippedFile {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewRewindRequest {
+    pub chat_id: String,
+    pub target_entry_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewRewindResponse {
+    pub chat_id: String,
+    pub target_entry_id: String,
+    pub target_turn_entry_id: String,
+    pub expected_head_entry_id: String,
+    pub rewind_epoch: u64,
+    pub preview_token: String,
+    pub removed_count: u32,
+    pub prompt_text: String,
+    #[serde(default)]
+    pub attachment_paths: Vec<String>,
+    pub coverage: RewindCoverage,
+    #[serde(default)]
+    pub overlap_warning: bool,
+    #[serde(default)]
+    pub files: Vec<RewindFileCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyRewindRequest {
+    pub chat_id: String,
+    pub target_entry_id: String,
+    pub expected_head_entry_id: String,
+    pub expected_rewind_epoch: u64,
+    pub preview_token: String,
+    #[serde(default)]
+    pub revert_paths: Vec<String>,
+    pub op_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyRewindResponse {
+    pub op_id: String,
+    pub chat_id: String,
+    pub marker_entry_id: String,
+    pub rewind_epoch: u64,
+    pub removed_count: u32,
+    #[serde(default)]
+    pub restored_paths: Vec<String>,
+    #[serde(default)]
+    pub kept_paths: Vec<String>,
+    #[serde(default)]
+    pub skipped_paths: Vec<RewindSkippedFile>,
+    pub can_undo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoRewindRequest {
+    pub chat_id: String,
+    pub op_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoRewindResponse {
+    pub op_id: String,
+    pub chat_id: String,
+    pub rewind_epoch: u64,
+    pub restored_message_count: u32,
+    #[serde(default)]
+    pub restored_files: Vec<String>,
+    #[serde(default)]
+    pub skipped_files: Vec<RewindSkippedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRewindStateRequest {
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRewindStateResponse {
+    pub chat_id: String,
+    pub rewind_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_marker_id: Option<String>,
+    pub undo_removed_count: u32,
+    pub can_undo: bool,
+    pub owes_replay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

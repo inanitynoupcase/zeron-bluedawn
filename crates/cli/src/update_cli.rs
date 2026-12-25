@@ -117,7 +117,7 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
                  Linux: curl -fsSL https://zeron.sh/install.sh | sh, or run install.sh from the release tarball\n\
                  macOS: download the new Zeron.app dmg, or rebuild from source.\n\
                  Windows: install with the Zeron setup .exe from {}, or rebuild from source.",
-                zeron_update::LATEST_RELEASE_PAGE
+                zeron_update::latest_release_page()
             )
         }
     }

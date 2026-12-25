@@ -125,6 +125,10 @@ return function(): Node
 		if panel and panel.step_tab and (panel.step_tab :: any)(by) then
 			return
 		end
+		local tabs: any = boundary.load("@app/screens/shell/session_tabs")
+		if tabs and tabs.step and tabs.step(by) then
+			return
+		end
 		local sidebar: any = boundary.load("@app/screens/shell/sidebar")
 		local ids: { string } = if sidebar then sidebar.order:peek() else {}
 		if #ids == 0 then

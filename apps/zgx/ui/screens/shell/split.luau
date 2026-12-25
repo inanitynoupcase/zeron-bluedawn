@@ -8,6 +8,7 @@ local motion = require("@ds/motion")
 local M = {}
 
 M.MAX = 6
+M.MAX_TABS = 12
 M.GAP = (ui.theme.get("zeron.inset.gap") :: number?) or 4
 
 export type Node = { kind: string, id: string?, children: { Node }?, shares: { number }?, key: string? }
@@ -413,45 +414,23 @@ ui.effect(function()
 	if not t then
 		local tab = leaf(id)
 		tab.key = fresh_key(id, list)
-		local more: { Node } = {}
-		local placed = false
-		for _, other in list do
-			if #leaves(other) >= 2 then
-				table.insert(more, other)
-			elseif not placed then
-				table.insert(more, tab)
-				placed = true
+		local more = table.clone(list)
+		table.insert(more, tab)
+		while #more > M.MAX_TABS do
+			local drop: number? = nil
+			for i, other in more do
+				if other ~= tab and #leaves(other) == 1 then
+					drop = i
+					break
+				end
 			end
-		end
-		if not placed then
-			table.insert(more, tab)
+			if not drop then
+				break
+			end
+			table.remove(more, drop)
 		end
 		trees:set(more)
 	end
-end)
-ui.effect(function()
-	local list = trees:get()
-	local focused = M.focused:peek()
-	local keep: Node? = nil
-	local alone = 0
-	for _, t in list do
-		if #leaves(t) == 1 then
-			alone += 1
-			if not (keep and focused and holds(keep, focused)) then
-				keep = t
-			end
-		end
-	end
-	if alone <= 1 then
-		return
-	end
-	local out: { Node } = {}
-	for _, t in list do
-		if #leaves(t) >= 2 or t == keep then
-			table.insert(out, t)
-		end
-	end
-	trees:set(out)
 end)
 
 M.tabs = steady(function(): { string }

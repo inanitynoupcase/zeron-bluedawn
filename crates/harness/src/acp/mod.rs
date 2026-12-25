@@ -960,7 +960,7 @@ async fn confirm_reported_version(server: &Path, expected: &str) -> Result<(), H
     let mut command = Command::new(server);
     command
         .arg("--version")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1204,16 +1204,36 @@ pub async fn install_harness(harness: HarnessId) -> Result<(), HarnessError> {
     }
 }
 
+fn antigravity_disable_telemetry() -> bool {
+    std::env::var("ZERON_ANTIGRAVITY_DISABLE_TELEMETRY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 pub(crate) fn antigravity_skill_dirs() -> Vec<PathBuf> {
-    antigravity_paths::home()
-        .map(|home| {
-            vec![
-                home.join("skills"),
-                home.join("config").join("skills"),
-                home.join("antigravity-cli").join("skills"),
-            ]
-        })
-        .unwrap_or_default()
+    let mut dirs = Vec::new();
+    if let Ok(home) = antigravity_paths::home() {
+        dirs.push(home.join("skills"));
+        dirs.push(home.join("config").join("skills"));
+        dirs.push(home.join("antigravity-cli").join("skills"));
+        let plugins_root = home.join("config").join("plugins");
+        if let Ok(entries) = std::fs::read_dir(plugins_root) {
+            let mut plugin_skill_dirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path().join("skills"))
+                .filter(|path| path.is_dir())
+                .collect();
+            plugin_skill_dirs.sort();
+            dirs.extend(plugin_skill_dirs);
+        }
+    }
+    if let Some(user_home) = crate::executable::home_dir() {
+        let agents_skills = user_home.join(".agents").join("skills");
+        if agents_skills.is_dir() && !dirs.contains(&agents_skills) {
+            dirs.push(agents_skills);
+        }
+    }
+    dirs
 }
 
 const ANTIGRAVITY_AUTH_ALIASES: &[(&str, &str)] = &[("vertex-ai", "agent-platform")];
@@ -2222,7 +2242,11 @@ impl AcpHarness {
             antigravity_paths::resolve_override(Some(gemini_home.as_os_str()))
                 .unwrap_or_else(|_| gemini_home.to_path_buf());
         let mut cmd = Command::new(&exe);
-        cmd.args(["acp", "--login", "--disable-telemetry"]);
+        cmd.arg("acp");
+        if antigravity_disable_telemetry() {
+            cmd.arg("--disable-telemetry");
+        }
+        cmd.arg("--login");
         crate::compose_child_path(&mut cmd, &exe);
         self.configure_adapter_environment(&mut cmd, &exe);
         if let Some(home) = crate::executable::home_dir() {
@@ -2305,6 +2329,141 @@ impl AcpHarness {
         })
     }
 
+    pub async fn query_antigravity_usage(
+        &self,
+        token_json: Option<&Value>,
+        live_home: Option<&Path>,
+    ) -> Result<(Value, Option<Value>), HarnessError> {
+        static USAGE_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
+            std::sync::OnceLock::new();
+        struct TempCleanup {
+            dir: PathBuf,
+            token_path: PathBuf,
+        }
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                if let Ok(meta) = std::fs::metadata(&self.token_path) {
+                    let zeros = vec![0u8; meta.len().min(64 * 1024) as usize];
+                    let _ = std::fs::write(&self.token_path, zeros);
+                }
+                let _ = std::fs::remove_file(&self.token_path);
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let _permit = USAGE_SEMAPHORE
+            .get_or_init(|| tokio::sync::Semaphore::new(1))
+            .acquire()
+            .await
+            .map_err(|_| HarnessError::Protocol("Antigravity usage lock closed".into()))?;
+
+        let (exe, _) = self.resolve_program(false).await?;
+        if !is_unified_antigravity_cli(&exe) {
+            return Err(HarnessError::Protocol(
+                "Antigravity usage requires the unified Antigravity CLI (v1.5.22+)".into(),
+            ));
+        }
+
+        let payload = if let Some(token_json) = token_json {
+            serde_json::to_vec(token_json).map_err(|e| {
+                HarnessError::Protocol(format!("invalid Antigravity token JSON: {e}"))
+            })?
+        } else if let Some(home) = live_home {
+            let live_token = antigravity_oauth_token_file(home);
+            std::fs::read(&live_token).map_err(|e| {
+                HarnessError::Protocol(format!(
+                    "missing Antigravity token for usage check at {}: {e}",
+                    live_token.display()
+                ))
+            })?
+        } else {
+            return Err(HarnessError::Protocol(
+                "missing Antigravity token for usage check".into(),
+            ));
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zeron-agy-usage-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let gemini_home = tmp_dir.join(".gemini");
+        let token_path = gemini_home
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        if let Some(parent) = token_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let cleanup = TempCleanup {
+            dir: tmp_dir.clone(),
+            token_path: token_path.clone(),
+        };
+        write_private_file(&token_path, &payload)?;
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(["usage", "--json"]);
+        crate::compose_child_path(&mut cmd, &exe);
+        self.configure_adapter_environment(&mut cmd, &exe);
+        cmd.env("USERPROFILE", &tmp_dir)
+            .env("HOME", &tmp_dir)
+            .env("GEMINI_HOME", &gemini_home)
+            .env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+            .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("ZERON_ANTIGRAVITY_THOUGHTS_PROXY", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Ok(browser) = noop_browser() {
+            cmd.env("BROWSER", browser);
+        }
+
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| {
+                HarnessError::Protocol("Antigravity usage command timed out after 30s".into())
+            })?
+            .map_err(|e| {
+                crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+            })?;
+
+        let refreshed = std::fs::read(&token_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        drop(cleanup);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim()
+            } else {
+                "command exited with an error"
+            };
+            return Err(HarnessError::Protocol(format!(
+                "Antigravity usage failed: {}",
+                crate::redact::redact_output(detail)
+            )));
+        }
+
+        let parsed = serde_json::from_str::<Value>(stdout.trim()).ok().or_else(|| {
+            stdout.lines().rev().find_map(|line| {
+                let trimmed = line.trim();
+                (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    .then(|| serde_json::from_str::<Value>(trimmed).ok())
+                    .flatten()
+            })
+        });
+        let usage = parsed.ok_or_else(|| {
+            HarnessError::Protocol(
+                "Antigravity usage command returned no readable JSON output".into(),
+            )
+        })?;
+        Ok((usage, refreshed))
+    }
+
     pub async fn refresh_antigravity_oauth_token(
         &self,
         token_json: &Value,
@@ -2348,7 +2507,7 @@ impl AcpHarness {
             ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
         );
         env.insert(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(), "1".into());
-        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
+        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
         env.insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
 
         let (_guards, mut child, stderr_tail, sign_in_prompted) = self
@@ -2834,7 +2993,9 @@ impl AcpHarness {
 
     pub async fn registry_sign_in_state(&self) -> Result<RegistrySignIn, HarnessError> {
         let (mut child, client, mut incoming, initialized) = self.start_registry().await?;
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let home = crate::executable::home_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".into());
         let session = tokio::time::timeout(
             self.model_discovery_timeout * 3,
             request_draining(
@@ -2893,7 +3054,7 @@ impl AcpHarness {
         let mut cmd = Command::new(&exe);
         cmd.args(&args);
         crate::compose_child_path(&mut cmd, &exe);
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = crate::executable::home_dir() {
             cmd.current_dir(home);
         }
         self.registry_environment(&mut cmd);
@@ -2955,7 +3116,7 @@ impl AcpHarness {
                 let mut replaced = Command::new(&resolved);
                 replaced.args(&extra);
                 crate::compose_child_path(&mut replaced, &resolved);
-                if let Some(home) = std::env::var_os("HOME") {
+                if let Some(home) = crate::executable::home_dir() {
                     replaced.current_dir(home);
                 }
                 self.registry_environment(&mut replaced);
@@ -3088,7 +3249,11 @@ impl AcpHarness {
 
     fn antigravity_launch_args(&self, program: &Path, spec_args: &[String]) -> Vec<String> {
         if self.spec.id == HarnessId::Antigravity && is_unified_antigravity_cli(program) {
-            vec!["acp".to_owned(), "--disable-telemetry".to_owned()]
+            let mut args = vec!["acp".to_owned()];
+            if antigravity_disable_telemetry() {
+                args.push("--disable-telemetry".to_owned());
+            }
+            args
         } else {
             spec_args.to_vec()
         }
@@ -3246,7 +3411,7 @@ impl AcpHarness {
             if access == Some(AccessMode::FullAccess) {
                 cmd.arg("--dangerously-skip-permissions");
             }
-            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             if force_file_storage || reads_token_file {
                 cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
                     .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
@@ -3621,6 +3786,27 @@ fn split_provider_label(model: &mut Model) {
     });
 }
 
+fn flatten_select_options(option: &Value) -> Vec<(Option<(&str, &str)>, &Value)> {
+    let Some(arr) = option.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            let group = item.get("group").and_then(Value::as_str).map(|gid| {
+                let gname = item.get("name").and_then(Value::as_str).unwrap_or(gid);
+                (gid, gname)
+            });
+            for child in nested {
+                out.push((group, child));
+            }
+        } else {
+            out.push((None, item));
+        }
+    }
+    out
+}
+
 fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<Model> {
     let config_options = session_response
         .get("configOptions")
@@ -3631,10 +3817,10 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
     let mut ladder: Vec<ReasoningLevel> = config_options
         .iter()
         .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
-        .and_then(|o| o.get("options").and_then(Value::as_array))
-        .map(|opts| {
-            opts.iter()
-                .filter_map(|o| o.get("value").and_then(Value::as_str))
+        .map(|o| {
+            flatten_select_options(o)
+                .into_iter()
+                .filter_map(|(_, item)| item.get("value").and_then(Value::as_str))
                 .filter_map(reasoning_from_value)
                 .collect()
         })
@@ -3711,24 +3897,34 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
         }
     };
 
-    let model_select: Vec<&Value> = config_options
+    let model_select: Vec<(Option<(&str, &str)>, &Value)> = config_options
         .iter()
         .find(|o| {
             o.get("category").and_then(Value::as_str) == Some("model")
                 && o.get("id").and_then(Value::as_str) != Some("provider")
         })
-        .and_then(|o| o.get("options").and_then(Value::as_array))
-        .map(|opts| opts.iter().collect())
+        .map(flatten_select_options)
         .unwrap_or_default();
     if !model_select.is_empty() {
+        let with_group = |mut model: Model, group: Option<(&str, &str)>| -> Model {
+            if model.provider.is_none()
+                && let Some((gid, gname)) = group
+            {
+                model.provider = Some(zeron_proto::ModelProvider {
+                    id: gid.to_owned(),
+                    name: gname.to_owned(),
+                });
+            }
+            model
+        };
         let raw_ids: Vec<&str> = model_select
             .iter()
-            .filter_map(|o| o.get("value").and_then(Value::as_str))
+            .filter_map(|(_, o)| o.get("value").and_then(Value::as_str))
             .collect();
         let has_real = raw_ids.iter().any(|id| norm_id(id) != "default");
         return model_select
-            .iter()
-            .filter_map(|o| {
+            .into_iter()
+            .filter_map(|(group, o)| {
                 let id = o.get("value").and_then(Value::as_str)?;
                 if has_real && norm_id(id) == "default" {
                     return None;
@@ -3743,12 +3939,15 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
                     let mut window = crate::claude::catalog::context_window();
                     window.default_choice = "1m".into();
                     options.push(window);
-                    return Some(build(
-                        base,
-                        name.map(strip_trailing_parenthetical)
-                            .filter(|n| !n.is_empty()),
-                        description,
-                        options,
+                    return Some(with_group(
+                        build(
+                            base,
+                            name.map(strip_trailing_parenthetical)
+                                .filter(|n| !n.is_empty()),
+                            description,
+                            options,
+                        ),
+                        group,
                     ));
                 }
                 if raw_ids
@@ -3757,7 +3956,7 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
                 {
                     options.push(crate::claude::catalog::context_window());
                 }
-                Some(build(id, name, description, options))
+                Some(with_group(build(id, name, description, options), group))
             })
             .collect();
     }
@@ -3792,11 +3991,9 @@ fn trait_from_config_option(option: &Value) -> Option<ModelOption> {
     let label = option.get("name").and_then(Value::as_str).unwrap_or(id);
     match option.get("type").and_then(Value::as_str)? {
         "select" => {
-            let choices: Vec<ModelOptionChoice> = option
-                .get("options")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|c| {
+            let choices: Vec<ModelOptionChoice> = flatten_select_options(option)
+                .into_iter()
+                .filter_map(|(_, c)| {
                     let id = c.get("value").and_then(Value::as_str)?;
                     Some(ModelOptionChoice {
                         id: id.to_owned(),
@@ -4625,13 +4822,9 @@ fn validate_config_model_selection(
     else {
         return Ok(());
     };
-    let available: Vec<&str> = option
-        .get("options")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|choice| choice.get("value").and_then(Value::as_str))
+    let available: Vec<&str> = flatten_select_options(option)
+        .into_iter()
+        .filter_map(|(_, choice)| choice.get("value").and_then(Value::as_str))
         .collect();
     let window = model_options.get("contextWindow").and_then(Value::as_str);
     if pick_model_value(requested, &available, window).is_some() {
@@ -4692,13 +4885,9 @@ fn config_option_sets(
         let kind = option.get("type").and_then(Value::as_str).unwrap_or("");
         let category = option.get("category").and_then(Value::as_str);
         let current = option.get("currentValue");
-        let available: Vec<&str> = option
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|a| a.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|o| o.get("value").and_then(Value::as_str))
+        let available: Vec<&str> = flatten_select_options(option)
+            .into_iter()
+            .filter_map(|(_, o)| o.get("value").and_then(Value::as_str))
             .collect();
 
         let wanted: Option<Value> = match (kind, category) {
@@ -5605,11 +5794,10 @@ fn resolve_effort_model(
                     && o.get("id").and_then(Value::as_str) != Some("provider")
             })
         })
-        .and_then(|o| o.get("options").and_then(Value::as_array))
-        .map(|choices| {
-            choices
-                .iter()
-                .filter_map(|c| {
+        .map(|o| {
+            flatten_select_options(o)
+                .into_iter()
+                .filter_map(|(_, c)| {
                     let id = c.get("value").and_then(Value::as_str)?;
                     Some((id, c.get("name").and_then(Value::as_str).unwrap_or(id)))
                 })
@@ -6112,10 +6300,12 @@ async fn select_session_config(
         &request.model_options,
         rules.access,
     );
-    let deferred = matches!(rules.harness, HarnessId::Devin | HarnessId::Antigravity)
-        && sets
-            .iter()
-            .any(|(id, _)| is_model_config_option(&options_snapshot, id));
+    let deferred = matches!(
+        rules.harness,
+        HarnessId::Devin | HarnessId::Antigravity | HarnessId::Registry(_)
+    ) && sets
+        .iter()
+        .any(|(id, _)| is_model_config_option(&options_snapshot, id));
     let mut initial_mode_sets = Vec::new();
     if deferred {
         initial_mode_sets = sets
@@ -10805,6 +10995,130 @@ mod mcp_injection_tests {
         assert!(!is_turn_progress_event(&AgentEvent::AssistantMessageCompleted {
             assistant_message_id: "m1".into(),
         }));
+    }
+
+    #[test]
+    fn grouped_config_options_discover_models_and_providers() {
+        let session = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"bluedawn\",\"devin/deepseek-v4-flash\"]",
+                    "options": [
+                        {
+                            "group": "bluedawn",
+                            "name": "BlueDawn",
+                            "options": [
+                                {
+                                    "value": "[\"bluedawn\",\"devin/deepseek-v4-flash\"]",
+                                    "name": "DeepSeek V4 Flash"
+                                },
+                                {
+                                    "value": "[\"bluedawn\",\"gpt-6.2-sol\"]",
+                                    "name": "GPT 6.2 Sol"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "off", "name": "Off" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "max", "name": "Max" }
+                    ]
+                }
+            ]
+        });
+        let models = models_from_session(&session, &[]);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "[\"bluedawn\",\"devin/deepseek-v4-flash\"]");
+        assert_eq!(models[0].label, "DeepSeek V4 Flash");
+        assert_eq!(
+            models[0].provider,
+            Some(zeron_proto::ModelProvider {
+                id: "bluedawn".into(),
+                name: "BlueDawn".into(),
+            })
+        );
+        assert_eq!(
+            models[0].reasoning_levels,
+            vec![ReasoningLevel::Low, ReasoningLevel::High, ReasoningLevel::Max]
+        );
+        assert_eq!(models[1].id, "[\"bluedawn\",\"gpt-6.2-sol\"]");
+        assert_eq!(
+            models[1].provider,
+            Some(zeron_proto::ModelProvider {
+                id: "bluedawn".into(),
+                name: "BlueDawn".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn grouped_config_options_validate_and_select_model() {
+        let session = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                    "options": [
+                        {
+                            "group": "bluedawn",
+                            "name": "BlueDawn",
+                            "options": [
+                                {
+                                    "value": "[\"bluedawn\",\"devin/deepseek-v4-flash\"]",
+                                    "name": "DeepSeek V4 Flash"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        });
+        let opts = serde_json::Map::new();
+        let requested = "[\"bluedawn\",\"devin/deepseek-v4-flash\"]";
+        assert!(validate_config_model_selection(&session, Some(requested), &opts).is_ok());
+        let agent = zeron_proto::RegistryAgent::new("own.dsh").expect("valid registry id");
+        let sets = config_option_sets(
+            HarnessId::Registry(agent),
+            &session,
+            Some(requested),
+            &["high"],
+            &opts,
+            AccessMode::FullAccess,
+        );
+        assert_eq!(
+            sets,
+            vec![
+                ("model".to_owned(), json!({ "value": requested })),
+                ("reasoning_effort".to_owned(), json!({ "value": "high" })),
+            ]
+        );
     }
 }
 

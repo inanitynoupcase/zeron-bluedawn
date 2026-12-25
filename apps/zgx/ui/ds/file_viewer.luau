@@ -33,15 +33,19 @@ export type Doc = {
 	absolute: string?,
 	conflict: boolean?,
 	deleted: boolean?,
+	candidates: { { path: string, dir: boolean? } }?,
+	incomplete: boolean?,
 }
 export type Props = {
 	doc: State<Doc?> | () -> Doc?,
 	root: string?,
+	root_path: string?,
 	limit: number?,
 	on_crumb: ((folder: string) -> ())?,
 	on_reveal: ((path: string) -> ())?,
 	on_open_editor: ((path: string) -> ())?,
 	on_open_default: ((path: string) -> ())?,
+	on_download: ((path: string, done: ((boolean) -> ())?) -> ())?,
 	openable: (() -> boolean)?,
 	more_menu: ((path: string, kind: "file" | "folder") -> { any })?,
 	on_retry: ((path: string) -> ())?,
@@ -56,6 +60,12 @@ export type Props = {
 	picture: ((path: string, src: string) -> string?)?,
 	on_link: ((path: string, target: string) -> ())?,
 	readonly: boolean?,
+	disable_html_preview: boolean?,
+	foreign_device: string?,
+	other_devices: (() -> { { id: string, name: string } })?,
+	on_search_device: ((device_id: string, device_name: string, path: string, cb: (any) -> ()) -> ())?,
+	on_pick_local: ((path: string) -> ())?,
+	on_pick_foreign: ((ref: any) -> ())?,
 	blocks: any?,
 	block_view: CodeEditor.BlockView?,
 	on_add_block: ((line: number) -> ())?,
@@ -105,6 +115,9 @@ end
 local function base_name(path: string): string
 	return string.match(path, "[^/]+$") or path
 end
+local function is_absolute(path: string): boolean
+	return string.sub(path, 1, 1) == "/" or string.match(path, "^%a:[/\\]") ~= nil
+end
 local function ext(path: string): string
 	return string.lower(string.match(base_name(path), "%.([^%.]+)$") or "")
 end
@@ -146,6 +159,120 @@ local function is_markdown(path: string): boolean
 	local e = ext(path)
 	return e == "md" or e == "markdown" or e == "mdx"
 end
+local function is_html(path: string): boolean
+	local e = ext(path)
+	return e == "html" or e == "htm"
+end
+local html_seq = 0
+local function has_webview(): boolean
+	return type((ui :: any).web) == "function" and type((ui :: any).webview) == "function"
+end
+local function file_base_url(path: string): string?
+	local slash = string.gsub(path, "\\", "/")
+	if slash == "" then
+		return nil
+	end
+	return `file:///{string.gsub(slash, "^/+", "")}`
+end
+local HtmlPreview = ui.component(function(p: { doc: () -> Doc?, text: State<string>, dirty: State<boolean>, openable: () -> boolean, root_path: string? }): Node
+	html_seq += 1
+	local web_id = `file-viewer-html-{html_seq}`
+	local web = (ui :: any).web(web_id)
+	local alive = true
+	local seq = 0
+	local active_token: string? = nil
+	local last_mode: string? = nil
+	local last_path: string? = nil
+	local last_src: string? = nil
+	local last_root: string? = nil
+	ui.on_cleanup(function()
+		alive = false
+		pcall(function()
+			web:close()
+		end)
+		pcall(ui.invoke, "files.html_preview_close", active_token or web_id)
+	end)
+	ui.effect(function()
+		local d = p.doc()
+		if not d then
+			return
+		end
+		local src = p.text:get()
+		local is_dirty = p.dirty:get()
+		local local_ok = p.openable()
+		if local_ok and d.absolute and d.absolute ~= "" then
+			local mode = if is_dirty then "dirty" else "disk"
+			local payload = if is_dirty then src else ""
+			local root = p.root_path or ""
+			if last_mode == mode and last_path == d.absolute and last_src == payload and last_root == root then
+				return
+			end
+			last_mode, last_path, last_src, last_root = mode, d.absolute, payload, root
+			seq += 1
+			local mine = seq
+			local abs_path = d.absolute
+			local ok, promise = pcall(ui.call, "files.html_preview", {
+				id = web_id,
+				path = abs_path,
+				root = p.root_path,
+				html = if is_dirty then src else nil,
+			})
+			if ok and promise and type(promise.after) == "function" then
+				promise:after(function(got: any)
+					if not alive or seq ~= mine then
+						if not alive and type(got) == "table" and type(got.token) == "string" and got.token ~= "" then
+							pcall(ui.invoke, "files.html_preview_close", got.token)
+						end
+						return
+					end
+					if type(got) == "table" and type(got.url) == "string" and got.url ~= "" then
+						if type(got.token) == "string" and got.token ~= "" then
+							active_token = got.token
+						end
+						pcall(function()
+							web:load(got.url)
+						end)
+					else
+						pcall(function()
+							web:html(src, file_base_url(abs_path))
+						end)
+					end
+				end, function()
+					if alive and seq == mine then
+						pcall(function()
+							web:html(src, file_base_url(abs_path))
+						end)
+					end
+				end)
+			else
+				pcall(function()
+					web:html(src, file_base_url(abs_path))
+				end)
+			end
+		else
+			if last_mode == "remote" and last_src == src then
+				return
+			end
+			last_mode, last_path, last_src, last_root = "remote", nil, src, nil
+			pcall(function()
+				web:html(src, nil)
+			end)
+		end
+	end)
+	return ui.div {
+		w_full = true,
+		h_full = true,
+		min_h = 0,
+		bg = "$surface",
+		(ui :: any).webview {
+			id = web_id,
+			label = locale.s("ds.file_viewer.preview"),
+			web = web,
+			w_full = true,
+			h_full = true,
+		},
+	}
+end)
 local function lines_in(text: string): number
 	local _, n = string.gsub(text, "\n", "")
 	if text ~= "" and string.sub(text, -1) ~= "\n" then
@@ -544,11 +671,20 @@ local function component(props: Props): Node
 	local zoom_label = ui.use_state("100%")
 	local copied = ui.use_state(false)
 	local copied_v = 0
+	local downloaded = ui.use_state(false)
+	local downloaded_v = 0
 	local image_commands: { [string]: () -> () } = {}
 	local text = ui.use_state("")
 	local base = ui.use_state("")
 	local dirty = ui.use_state(false)
 	local stale = ui.use_state(false)
+	local peer_state = ui.use_state(nil :: {
+		device: string,
+		status: string,
+		configured: boolean?,
+		incomplete: boolean?,
+		hits: { any }?,
+	}?)
 	local readonly = props.readonly == true or props.on_save == nil
 	local editor_commands: { [string]: () -> () } = {}
 	type Draft = { text: string, base: string }
@@ -588,6 +724,9 @@ local function component(props: Props): Node
 		if is_markdown(d.path) then
 			return "markdown"
 		end
+		if is_html(d.path) and not props.disable_html_preview then
+			return "html"
+		end
 		return "code"
 	end
 	ui.effect(function()
@@ -607,6 +746,7 @@ local function component(props: Props): Node
 				base:set(if draft then draft.base else t)
 				text:set(if draft then draft.text else t)
 				stale:set(draft ~= nil and d ~= nil and d.state == "ready" and not d.deleted and draft.base ~= t)
+				peer_state:set(nil)
 			end)
 		elseif d and d.deleted then
 			if base:peek() ~= "" then
@@ -694,12 +834,13 @@ local function component(props: Props): Node
 	local function folders(path: () -> string, size: string, trail: boolean?, shrink: number?): Node
 		local tall = if size == "$font.size.md" then 20 else 16
 		local crumbs = ui.computed(function(): { Crumb }
+			local p = path()
 			local segs: { string } = {}
-			for seg in string.gmatch(path(), "[^/]+") do
+			for seg in string.gmatch(p, "[^/]+") do
 				table.insert(segs, seg)
 			end
 			local out: { Crumb } = {}
-			if props.root then
+			if props.root and not is_absolute(p) then
 				table.insert(out, { label = props.root, folder = "", last = #segs <= 1 })
 			end
 			local acc = ""
@@ -726,7 +867,8 @@ local function component(props: Props): Node
 					hover = { bg = "$hover", color = "$text.secondary" },
 					active = { bg = "$pressed", color = "$text.secondary" },
 					on_click = function()
-						if props.on_crumb then
+						local d = doc_peek()
+						if props.on_crumb and not (d and is_absolute(d.path)) then
 							props.on_crumb(c.folder)
 						end
 					end,
@@ -805,7 +947,8 @@ local function component(props: Props): Node
 			return if d then d.status else nil
 		end
 		local function nested(): boolean
-			return props.root ~= nil or string.find(path(), "/", 1, true) ~= nil
+			local p = path()
+			return (props.root ~= nil and not is_absolute(p)) or string.find(p, "/", 1, true) ~= nil
 		end
 		local head: Head = props.head or "line"
 		return ui.presence(function(): string?
@@ -826,7 +969,8 @@ local function component(props: Props): Node
 					end),
 					FadeText {
 						function(): string
-							return if props.root then `{props.root}/{path()}` else path()
+							local p = path()
+							return if props.root and not is_absolute(p) then `{props.root}/{p}` else p
 						end,
 						min_w = 0,
 						font = "$font.mono",
@@ -924,6 +1068,21 @@ local function component(props: Props): Node
 					},
 				},
 				unsaved(),
+				if props.foreign_device
+					then ui.row {
+						shrink = 0,
+						px = "$space.2",
+						py = "$zeron.space.hair",
+						rounded = "$radius.sm",
+						bg = "$zeron.secondary.bg",
+						ui.text {
+							props.foreign_device,
+							literal = true,
+							text_size = "$font.size.xs",
+							color = "$text.secondary",
+						},
+					}
+					else nil,
 				ui.presence(status, status_mark),
 			}
 		end, { grow = 1, min_w = 0, h_full = true })
@@ -936,7 +1095,7 @@ local function component(props: Props): Node
 	end
 	local function editing(): boolean
 		local k = kind()
-		return k == "code" or (k == "markdown" and not rendered:get())
+		return k == "code" or ((k == "markdown" or k == "html") and not rendered:get())
 	end
 	local function zoom(name: string): () -> ()
 		return function()
@@ -958,6 +1117,31 @@ local function component(props: Props): Node
 	end
 	local reveal_file = on_path(props.on_reveal)
 	local open_file = on_path(props.on_open_editor)
+	local function downloadable(): boolean
+		local k = kind()
+		return k == "code" or k == "markdown" or k == "html" or k == "image" or k == "binary" or k == "large"
+	end
+	local download_file = if props.on_download
+		then function()
+			local d = doc_peek()
+			if not d or not props.on_download then
+				return
+			end
+			props.on_download(d.absolute or d.path, function(saved: boolean)
+				if not saved then
+					return
+				end
+				downloaded_v += 1
+				local ver = downloaded_v
+				downloaded:set(true)
+				ui.after(1400, function()
+					if downloaded_v == ver then
+						downloaded:set(false)
+					end
+				end)
+			end)
+		end
+		else nil
 	local function openable(): boolean
 		return props.openable == nil or props.openable()
 	end
@@ -1133,6 +1317,9 @@ local function component(props: Props): Node
 	row { label = "ds.file_viewer.fit", keys = "cmd+0", when = shows({ "image" }), on_click = zoom("fit") }
 	row { label = "ds.file_viewer.actual_size", keys = "cmd+1", when = shows({ "image" }), on_click = zoom("actual") }
 	row { label = "ds.file_viewer.copy_path", icon = "copy", keys = "alt+cmd+c", when = narrower(ROOM_ALL, has_file), on_click = copy_path }
+	if download_file then
+		row { label = "ds.file_viewer.download", icon = "download", when = downloadable, on_click = download_file }
+	end
 	if reveal_file then
 		row { label = "ds.file_viewer.reveal", args = { platform = locale.platform() }, icon = "folder", keys = "alt+cmd+r", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = reveal_file }
 	end
@@ -1244,14 +1431,14 @@ local function component(props: Props): Node
 			ui.show(editing, ui.row {
 				gap = "$zeron.space.hair",
 				mr = function(): any
-					return if shows({ "markdown" })() then "$space.1" else 0
+					return if shows({ "markdown", "html" })() then "$space.1" else 0
 				end,
 				toggle("ds.file_viewer.find", "search", find_open, "cmd+f"),
 				ui.show(function(): boolean
 					return room() >= ROOM_TOOLS
 				end, toggle("ds.file_viewer.wrap_lines", "wrap-text", wrap, "alt+z")),
 			}),
-			ui.show(shows({ "markdown" }), source_switch()),
+			ui.show(shows({ "markdown", "html" }), source_switch()),
 			ui.show(shows({ "image" }), zoom_controls()),
 			ui.show(function(): boolean
 				return has_file() and room() >= ROOM_ALL
@@ -1270,6 +1457,15 @@ local function component(props: Props): Node
 				if reveal_file then ui.show(openable, action("ds.file_viewer.reveal", "folder", reveal_file, "alt+cmd+r", { platform = locale.platform() })) else nil,
 				if open_file then ui.show(openable, action("ds.file_viewer.open_in_editor", "arrow-up-right", open_file)) else nil,
 			}),
+			if download_file then
+				ui.show(downloadable, action(
+					"ds.file_viewer.download",
+					function(): Icon.Name
+						return if downloaded:get() then "check" else "download"
+					end,
+					download_file
+				))
+			else nil,
 			ui.show(has_file, ui.menu(Menu.panel {
 				open = menu_open,
 				anchor = more,
@@ -1408,6 +1604,20 @@ local function component(props: Props): Node
 		if k == "loading" then
 			return loading()
 		elseif k == "binary" then
+			local btns: { any } = {}
+			if props.on_open_default and openable() then
+				table.insert(btns, { label = locale.t("ds.file_viewer.binary.open_default"), primary = true, on_click = function()
+					(props.on_open_default :: (string) -> ())(doc_.absolute or doc_.path)
+				end })
+			end
+			if download_file then
+				table.insert(btns, { label = locale.t("ds.file_viewer.download"), primary = not (props.on_open_default and openable()), on_click = download_file })
+			end
+			if props.on_reveal and openable() then
+				table.insert(btns, { label = locale.t("ds.file_viewer.reveal", { platform = locale.platform() }), on_click = function()
+					(props.on_reveal :: (string) -> ())(doc_.absolute or doc_.path)
+				end })
+			end
 			return notice(
 				"file-code",
 				function(): string
@@ -1418,20 +1628,18 @@ local function component(props: Props): Node
 						then locale.s("ds.file_viewer.binary.body_size", { size = bytes(doc_.size) })
 						else locale.s("ds.file_viewer.binary.body")
 				end,
-				{
-					if props.on_open_default and openable()
-						then { label = locale.t("ds.file_viewer.binary.open_default"), primary = true, on_click = function()
-							(props.on_open_default :: (string) -> ())(doc_.absolute or doc_.path)
-						end }
-						else nil :: any,
-					if props.on_reveal and openable()
-						then { label = locale.t("ds.file_viewer.reveal", { platform = locale.platform() }), on_click = function()
-							(props.on_reveal :: (string) -> ())(doc_.absolute or doc_.path)
-						end }
-						else nil :: any,
-				}
+				btns
 			)
 		elseif k == "large" then
+			local btns: { any } = {}
+			if props.on_open_editor and openable() then
+				table.insert(btns, { label = locale.t("ds.file_viewer.open_in_editor"), primary = true, on_click = function()
+					(props.on_open_editor :: (string) -> ())(doc_.absolute or doc_.path)
+				end })
+			end
+			if download_file then
+				table.insert(btns, { label = locale.t("ds.file_viewer.download"), primary = not (props.on_open_editor and openable()), on_click = download_file })
+			end
 			return notice(
 				"info-circle",
 				function(): string
@@ -1440,13 +1648,7 @@ local function component(props: Props): Node
 				function(): string
 					return locale.s("ds.file_viewer.large.body", { size = bytes(doc_.size), limit = bytes(props.limit or 8 * 1024 * 1024) })
 				end,
-				{
-					if props.on_open_editor and openable()
-						then { label = locale.t("ds.file_viewer.open_in_editor"), primary = true, on_click = function()
-							(props.on_open_editor :: (string) -> ())(doc_.absolute or doc_.path)
-						end }
-						else nil :: any,
-				}
+				btns
 			)
 		elseif k == "gone" then
 			return notice(
@@ -1458,6 +1660,201 @@ local function component(props: Props): Node
 					return locale.s("ds.file_viewer.gone.body")
 				end
 			)
+		elseif k == "missing" or k == "ambiguous" then
+			local list_col: ContainerProps = { w_full = true, max_w = 480, gap = "$space.2", items = "stretch" }
+			if k == "ambiguous" and doc_.candidates and #doc_.candidates > 0 and props.on_pick_local then
+				for i, c in doc_.candidates do
+					if i > 12 then
+						break
+					end
+					local p = c.path
+					table.insert(list_col, ui.button {
+						label = p,
+						w_full = true,
+						px = "$space.3",
+						py = "$space.2",
+						rounded = "$radius.md",
+						bg = "$zeron.secondary.bg",
+						hover = { bg = "$zeron.secondary.hover" },
+						on_click = function()
+							(props.on_pick_local :: (string) -> ())(p)
+						end,
+						ui.row {
+							w_full = true,
+							min_w = 0,
+							gap = "$space.2",
+							items = "center",
+							ui.div { shrink = 0, FileIcon { name = base_name(p), size = 14 } },
+							FadeText { p, min_w = 0, font = "$font.mono", text_size = "$font.size.sm", color = "$text.primary" },
+						},
+					})
+				end
+			end
+			if doc_.incomplete then
+				table.insert(list_col, ui.text {
+					locale.s("ds.file_viewer.missing.incomplete"),
+					literal = true,
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
+					align = "center",
+				})
+			end
+			if props.other_devices and props.on_search_device then
+				local peer_buttons = ui.presence(function(): string
+					local peers = (props.other_devices :: () -> { { id: string, name: string } })()
+					if #peers == 0 then
+						return ""
+					end
+					local parts: { string } = {}
+					for _, peer in peers do
+						table.insert(parts, `{peer.id}\0{peer.name}`)
+					end
+					return table.concat(parts, "\1")
+				end, function(sig: string): Node
+					if sig == "" then
+						return ui.div {}
+					end
+					local peers = (props.other_devices :: () -> { { id: string, name: string } })()
+					local peer_row: ContainerProps = { gap = "$space.2", justify = "center", flex_wrap = true, mt = "$space.2" }
+					for _, peer in peers do
+						local pid, pname = peer.id, peer.name
+						table.insert(peer_row, ui.button {
+							label = locale.s("ds.file_viewer.missing.search_on", { device = pname }),
+							h = 28,
+							px = "$space.3",
+							rounded = "$radius.lg",
+							bg = "$zeron.secondary.bg",
+							color = "$text.primary",
+							hover = { bg = "$zeron.secondary.hover" },
+							active = { bg = "$zeron.secondary.active" },
+							on_click = function()
+								peer_state:set({ device = pname, status = "loading" })
+								;(props.on_search_device :: any)(pid, pname, doc_.path, function(res: any)
+									if type(res) ~= "table" then
+										peer_state:set({ device = pname, status = "done", configured = false, hits = {} })
+										return
+									end
+									peer_state:set({
+										device = pname,
+										status = "done",
+										configured = res.configured == true,
+										incomplete = res.incomplete == true,
+										hits = res.hits or {},
+									})
+								end)
+							end,
+							ui.text {
+								locale.s("ds.file_viewer.missing.search_on", { device = pname }),
+								literal = true,
+								text_size = "$font.size.sm",
+								weight = "$font.weight.medium",
+							},
+						})
+					end
+					return ui.row(peer_row)
+				end)
+				table.insert(list_col, peer_buttons)
+			end
+			local peer_results = ui.presence(function(): string
+				local ps = peer_state:get()
+				return if ps then `{ps.device}:{ps.status}:{#(ps.hits or {})}` else "none"
+			end, function(): Node
+				local ps = peer_state:peek()
+				if not ps then
+					return ui.div {}
+				end
+				if ps.status == "loading" then
+					return ui.text {
+						locale.s("ds.file_viewer.missing.searching_on", { device = ps.device }),
+						literal = true,
+						text_size = "$font.size.sm",
+						color = "$text.secondary",
+						align = "center",
+					}
+				end
+				local hits = ps.hits or {}
+				if #hits == 0 then
+					local msg = if ps.configured
+						then locale.s("ds.file_viewer.missing.not_on_device", { name = name, device = ps.device })
+						else locale.s("ds.file_viewer.missing.unconfigured", { device = ps.device })
+					return ui.text { msg, literal = true, text_size = "$font.size.sm", color = "$text.tertiary", align = "center", wrap = true }
+				end
+				local out: ContainerProps = { w_full = true, gap = "$space.2", mt = "$space.1" }
+				for i, h in hits do
+					if i > 12 then
+						break
+					end
+					local hit = h
+					local label = `{hit.device_name} · {hit.label} / {hit.path}`
+					table.insert(out, ui.button {
+						label = label,
+						w_full = true,
+						px = "$space.3",
+						py = "$space.2",
+						rounded = "$radius.md",
+						bg = "$zeron.secondary.bg",
+						hover = { bg = "$zeron.secondary.hover" },
+						on_click = function()
+							if props.on_pick_foreign then
+								props.on_pick_foreign(hit)
+							end
+						end,
+						ui.row {
+							w_full = true,
+							min_w = 0,
+							gap = "$space.2",
+							items = "center",
+							ui.div { shrink = 0, FileIcon { name = base_name(hit.path), size = 14 } },
+							FadeText { label, min_w = 0, font = "$font.mono", text_size = "$font.size.sm", color = "$text.primary" },
+						},
+					})
+				end
+				if ps.incomplete then
+					table.insert(out, ui.text {
+						locale.s("ds.file_viewer.missing.incomplete"),
+						literal = true,
+						text_size = "$font.size.xs",
+						color = "$text.tertiary",
+						align = "center",
+					})
+				end
+				return ui.column(out)
+			end)
+			table.insert(list_col, peer_results)
+			return ui.column {
+				w_full = true,
+				h_full = true,
+				items = "center",
+				justify = "center",
+				px = "$space.6",
+				py = "$space.4",
+				gap = "$space.2",
+				ui.div { color = "$text.tertiary", mb = "$space.1", Icon { name = "document", size = 24 } },
+				ui.text {
+					if k == "ambiguous"
+						then locale.s("ds.file_viewer.ambiguous.title", { name = name })
+						else locale.s("ds.file_viewer.missing.title", { name = name }),
+					literal = true,
+					text_size = "$font.size.lg",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
+					align = "center",
+					wrap = true,
+					max_w = 420,
+				},
+				ui.text {
+					if k == "ambiguous"
+						then locale.s("ds.file_viewer.ambiguous.body")
+						else locale.s("ds.file_viewer.missing.body"),
+					literal = true,
+					text_size = "$font.size.md",
+					color = "$text.secondary",
+					align = "center",
+					wrap = true,
+					max_w = 420,
+				},
+				if #list_col > 0 then ui.column(list_col) else nil,
+			}
 		elseif k == "error" then
 			return notice(
 				"danger-triangle",
@@ -1531,6 +1928,20 @@ local function component(props: Props): Node
 				mode = "wait",
 			})
 		end
+		if k == "html" then
+			return ui.presence(rendered, function(on: boolean): Node
+				if on and has_webview() then
+					return HtmlPreview { doc = doc, text = text, dirty = dirty, openable = openable, root_path = props.root_path }
+				end
+				return code("html", doc_.path)
+			end, {
+				w_full = true,
+				h_full = true,
+				enter = Motion.transition({ opacity = { 0, 1 }, duration = 140 }),
+				exit = Motion.transition({ opacity = 0, duration = 80 }),
+				mode = "wait",
+			})
+		end
 		return code(language, doc_.path)
 	end, {
 		w_full = true,
@@ -1564,7 +1975,7 @@ local function component(props: Props): Node
 						table.insert(parts, `{d.width} × {d.height}`)
 					end
 					table.insert(parts, string.upper(ext(d.path)))
-				elseif k == "code" or k == "markdown" then
+				elseif k == "code" or k == "markdown" or k == "html" then
 					local lang = Syntax.name(Syntax.language(d.path))
 					if lang ~= "" then
 						table.insert(parts, lang)
@@ -1590,7 +2001,7 @@ local function component(props: Props): Node
 
 	local box: { [any]: any } = {}
 	for k, v in props do
-		if k ~= "doc" and k ~= "root" and k ~= "limit" and k ~= "readonly" and k ~= "blocks" and k ~= "block_view" and k ~= "head" and k ~= "lead" and k ~= "hooks" and k ~= "drafts" and k ~= "places" and k ~= "openable" and k ~= "more_menu" and k ~= "wrap_default" and k ~= "autosave" and k ~= "code_size" and k ~= "picture" and k ~= "reveal_line" and k ~= "escape_hint" and string.sub(tostring(k), 1, 3) ~= "on_" and k ~= "children" then
+		if k ~= "doc" and k ~= "root" and k ~= "root_path" and k ~= "limit" and k ~= "readonly" and k ~= "blocks" and k ~= "block_view" and k ~= "head" and k ~= "lead" and k ~= "hooks" and k ~= "drafts" and k ~= "places" and k ~= "openable" and k ~= "more_menu" and k ~= "wrap_default" and k ~= "autosave" and k ~= "code_size" and k ~= "picture" and k ~= "reveal_line" and k ~= "escape_hint" and k ~= "disable_html_preview" and k ~= "foreign_device" and k ~= "other_devices" and string.sub(tostring(k), 1, 3) ~= "on_" and k ~= "children" then
 			box[k] = v
 		end
 	end
@@ -1601,7 +2012,7 @@ local function component(props: Props): Node
 	box[#box + 1] = body
 	box[#box + 1] = ui.show(function(): boolean
 		local k = kind()
-		return k == "image" or (k == "markdown" and rendered:get())
+		return k == "image" or ((k == "markdown" or k == "html") and rendered:get())
 	end, foot)
 	return ui.column(box)
 end

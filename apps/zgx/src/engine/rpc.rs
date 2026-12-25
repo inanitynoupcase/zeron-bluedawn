@@ -240,29 +240,52 @@ fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(u
     #[cfg(not(unix))]
     let _ = socket.get_ref().set_read_timeout(Some(Duration::from_millis(15)));
     let fail = |error: tungstenite::Error| frames.push(None, Some(error.to_string()));
+    let mut pending_write: Option<tungstenite::Message> = None;
     #[cfg(unix)]
     let mut read_some = false;
     loop {
-        loop {
-            match rx.try_recv() {
-                Ok(text) => match socket.write(tungstenite::Message::text(text)) {
-                    Ok(()) => {}
-                    Err(error) if would_block(&error) => {}
-                    Err(error) => return fail(error),
-                },
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let _ = socket.close(None);
-                    let _ = socket.flush();
-                    return;
+        if let Some(msg) = pending_write.take() {
+            match socket.flush() {
+                Ok(()) => {}
+                Err(error) if would_block(&error) => {}
+                Err(error) => return fail(error),
+            }
+            match socket.write(msg) {
+                Ok(()) => {}
+                Err(tungstenite::Error::WriteBufferFull(unsent)) => {
+                    pending_write = Some(*unsent);
+                }
+                Err(error) if would_block(&error) => {}
+                Err(error) => return fail(error),
+            }
+        }
+        if pending_write.is_none() {
+            loop {
+                match rx.try_recv() {
+                    Ok(text) => match socket.write(tungstenite::Message::text(text)) {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::WriteBufferFull(unsent)) => {
+                            pending_write = Some(*unsent);
+                            break;
+                        }
+                        Err(error) if would_block(&error) => {}
+                        Err(error) => return fail(error),
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = socket.close(None);
+                        let _ = socket.flush();
+                        return;
+                    }
                 }
             }
         }
-        let unsent = match socket.flush() {
-            Ok(()) => false,
-            Err(error) if would_block(&error) => true,
-            Err(error) => return fail(error),
-        };
+        let unsent = pending_write.is_some()
+            || match socket.flush() {
+                Ok(()) => false,
+                Err(error) if would_block(&error) => true,
+                Err(error) => return fail(error),
+            };
         loop {
             match socket.read() {
                 Ok(tungstenite::Message::Text(text)) => {

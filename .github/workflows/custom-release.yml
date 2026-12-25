@@ -1,0 +1,267 @@
+name: custom release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Custom release version (e.g. 0.3.39.2)
+        type: string
+        required: true
+      platforms:
+        description: Platforms to build (space-separated subset of 'windows macos')
+        type: string
+        default: windows macos
+      publish_release:
+        description: Publish GitHub Release and signed manifests
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      base_url: ${{ steps.check.outputs.base_url }}
+      pubkey: ${{ steps.check.outputs.pubkey }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: check
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          BASE_URL_VAR: ${{ vars.ZERON_CUSTOM_BASE_URL }}
+          PUBKEY_VAR: ${{ vars.ZERON_UPDATE_PUBKEY }}
+        run: |
+          workspace="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          if [[ ! "$VERSION_INPUT" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(\.[0-9]+)?(-beta\.[0-9]+)?$ ]]; then
+            echo "Invalid version '$VERSION_INPUT' (expected x.y.z, x.y.z.w, or x.y.z-beta.n)" >&2
+            exit 1
+          fi
+          if [[ "${BASH_REMATCH[1]}" != "$workspace" ]]; then
+            echo "Version core '${BASH_REMATCH[1]}' does not match Cargo.toml workspace version '$workspace'" >&2
+            exit 1
+          fi
+          base_url="${BASE_URL_VAR:-https://zeron.bluedawn.cloud}"
+          base_url="${base_url%/}"
+          if [[ "$base_url" != https://* ]]; then
+            echo "ZERON_CUSTOM_BASE_URL must use https://" >&2
+            exit 1
+          fi
+          if [[ -z "$PUBKEY_VAR" ]]; then
+            echo "Missing repository variable ZERON_UPDATE_PUBKEY" >&2
+            exit 1
+          fi
+          {
+            echo "version=$VERSION_INPUT"
+            echo "base_url=$base_url"
+            echo "pubkey=$PUBKEY_VAR"
+          } >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: validate
+    if: contains(inputs.platforms, 'windows')
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ZGX_VERSION: ${{ needs.validate.outputs.version }}
+      ZERON_CUSTOM_RELEASES_URL: ${{ needs.validate.outputs.base_url }}/win
+      ZERON_UPDATE_PUBKEY: ${{ needs.validate.outputs.pubkey }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: custom-win
+          workspaces: |
+            . -> target
+            apps/zgx -> target
+      - name: build release engine
+        env:
+          ZERON_ENGINE_VERSION: ${{ needs.validate.outputs.version }}
+          LUAU_CXXFLAGS: -DNDEBUG
+          CL: /utf-8
+        run: |
+          cargo build --release --locked -p zeron
+          if ($LASTEXITCODE -ne 0) { throw 'Windows engine build failed' }
+          "ZGX_ENGINE=$((Resolve-Path -LiteralPath './target/release/zeron.exe').Path)" >> $env:GITHUB_ENV
+      - name: package installer and portable zip
+        env:
+          CL: /utf-8
+          LUAU_CXXFLAGS: -DNDEBUG
+        run: ./scripts/package-windows.ps1 -ReleasesUrl $env:ZERON_CUSTOM_RELEASES_URL -ZgxVersion $env:ZGX_VERSION -ZgxEngine $env:ZGX_ENGINE
+      - name: verify package
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::ExtractToDirectory("target/package/zeron-$env:ZGX_VERSION-windows-x86_64.zip", $dir)
+          $uiProc = Start-Process -FilePath "$dir/zeron.exe" -ArgumentList '--verify-package' -Wait -PassThru -NoNewWindow
+          if ($uiProc.ExitCode -ne 0) { throw "--verify-package exited $($uiProc.ExitCode)" }
+          $ver = (& "$dir/zeron.exe" --version | Out-String).Trim()
+          if ($ver -ne "zeron $env:ZGX_VERSION") { throw "Unexpected UI version: '$ver'" }
+          $engVer = (& "$dir/beta/$env:ZGX_VERSION/engine/zeron.exe" --version | Out-String).Trim()
+          if ($engVer -ne "zeron $env:ZGX_VERSION") { throw "Unexpected engine version: '$engVer'" }
+          $feed = (Get-Content -Raw "$dir/zeron-update.json" | ConvertFrom-Json).releases_url
+          if ($feed -ne $env:ZERON_CUSTOM_RELEASES_URL) { throw "Unexpected feed URL: '$feed'" }
+          $setup = "target/package/zeron-$env:ZGX_VERSION-windows-x86_64-setup.exe"
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "Missing setup installer: $setup" }
+          Get-ChildItem target/package -File | Select-Object Name, Length
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: custom-windows-x86_64
+          path: |
+            target/package/zeron-*.zip
+            target/package/zeron-*-setup.exe
+          if-no-files-found: error
+
+  macos:
+    needs: validate
+    if: contains(inputs.platforms, 'macos')
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      ZGX_VERSION: ${{ needs.validate.outputs.version }}
+      ZERON_CUSTOM_RELEASES_URL: ${{ needs.validate.outputs.base_url }}/mac
+      ZERON_UPDATE_PUBKEY: ${{ needs.validate.outputs.pubkey }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/Library/Caches/zgx-ghostty
+          key: zgx-ghostty-${{ hashFiles('apps/zgx/Cargo.lock') }}
+          restore-keys: zgx-ghostty-
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: custom-mac
+          workspaces: |
+            . -> target
+            apps/zgx -> target
+      - name: build release engine
+        env:
+          ZERON_ENGINE_VERSION: ${{ needs.validate.outputs.version }}
+          LUAU_CXXFLAGS: -DNDEBUG
+        run: cargo build --release --locked -p zeron --bin zeron-engine
+      - name: package ad-hoc macOS app and dmg
+        env:
+          CARGO_FLAGS: --locked
+          LUAU_CXXFLAGS: -DNDEBUG
+        run: ZGX_ENGINE="$GITHUB_WORKSPACE/target/release/zeron-engine" scripts/package-zgx-macos.sh
+      - name: inspect app bundle
+        run: |
+          app="target/package-zgx/Zeron.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract ZeronVersion raw "$plist")" = "$ZGX_VERSION"
+          test "$(plutil -extract ZeronEngineVersion raw "$plist")" = "$ZGX_VERSION"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = 13.0
+          test "$("$app/Contents/MacOS/zeron" --version)" = "zeron $ZGX_VERSION"
+          feed="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["releases_url"])' "$app/Contents/Resources/zeron-update.json")"
+          test "$feed" = "$ZERON_CUSTOM_RELEASES_URL"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ls -lh target/package-zgx/*.dmg target/package-zgx/*.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: custom-macos-arm64
+          path: |
+            target/package-zgx/*.dmg
+            target/package-zgx/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [validate, windows, macos]
+    if: >-
+      always() &&
+      inputs.publish_release &&
+      needs.validate.result == 'success' &&
+      (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
+      (needs.windows.result == 'success' || needs.macos.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      BASE_URL: ${{ needs.validate.outputs.base_url }}
+      PUBKEY: ${{ needs.validate.outputs.pubkey }}
+      SIGNING_KEY: ${{ secrets.ZERON_UPDATE_SIGNING_KEY }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: generate and sign manifests
+        run: |
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "Missing secret ZERON_UPDATE_SIGNING_KEY" >&2
+            exit 1
+          fi
+          mkdir -p out
+          keyfile="$RUNNER_TEMP/update-signing.key"
+          signers="$RUNNER_TEMP/allowed_signers"
+          printf '%s\n' "${SIGNING_KEY%$'\n'}" > "$keyfile"
+          chmod 600 "$keyfile"
+          printf 'zeron-update namespaces="zeron-update" %s\n' "$PUBKEY" > "$signers"
+
+          cp dist/* out/
+          make_manifest() {
+            local out_file="$1"
+            shift
+            local extra="$1"
+            shift
+            local json
+            json="$(jq -n --arg version "$VERSION" --arg engine "$VERSION" --argjson extra "$extra" '{version: $version, engineVersion: $engine, files: {}} + $extra')"
+            local found=0
+            for f in "$@"; do
+              test -f "dist/$f" || continue
+              found=1
+              sha="$(sha256sum "dist/$f" | awk '{print $1}')"
+              json="$(jq --arg name "$f" --arg sha "$sha" '.files[$name] = {sha256: $sha}' <<< "$json")"
+            done
+            if [[ "$found" -eq 1 ]]; then
+              printf '%s' "$json" > "out/$out_file"
+              ssh-keygen -Y sign -f "$keyfile" -n zeron-update "out/$out_file"
+              ssh-keygen -Y verify -f "$signers" -I zeron-update -n zeron-update -s "out/$out_file.sig" < "out/$out_file"
+            fi
+          }
+
+          make_manifest win-manifest.json '{}' \
+            "zeron-$VERSION-windows-x86_64.zip" \
+            "zeron-$VERSION-windows-x86_64-setup.exe"
+          make_manifest mac-manifest.json '{"minimumMacOS":"13.0"}' \
+            "zeron-$VERSION-macos-arm64-app.tar.gz" \
+            "zeron-$VERSION-macos-arm64.dmg"
+
+          (cd dist && sha256sum *) > out/SHA256SUMS.txt
+          rm -f "$keyfile" "$signers"
+          ls -lh out/
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: v${{ needs.validate.outputs.version }}
+          name: Zeron BlueDawn v${{ needs.validate.outputs.version }}
+          make_latest: "true"
+          overwrite_files: true
+          files: out/*
+          body: |
+            ## Zeron BlueDawn v${{ needs.validate.outputs.version }}
+
+            Custom desktop build based on upstream Zeron `v0.3.39`. Unsigned Windows / ad-hoc macOS binaries, protected with Ed25519-signed manifests and mandatory SHA-256 verification.
+
+            ### Quick Install (recommended — avoids browser SmartScreen / Gatekeeper quarantine)
+            - **Windows x64 (PowerShell):** `irm ${{ needs.validate.outputs.base_url }}/install.ps1 | iex`
+            - **macOS Apple Silicon (Terminal):** `curl -fsSL ${{ needs.validate.outputs.base_url }}/install.sh | sh`
+
+            Full changelog, diff vs stock `v0.3.39`, and direct downloads: ${{ needs.validate.outputs.base_url }}

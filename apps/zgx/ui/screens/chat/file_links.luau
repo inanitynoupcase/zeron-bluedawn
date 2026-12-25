@@ -174,16 +174,42 @@ local function suffix(target: string): (string | false, number?, number?, number
 	return before, n, nil, nil
 end
 
+local function strip_verbatim(root: string): string
+	local stripped = string.gsub(root, "^\\\\%?\\", "")
+	stripped = string.gsub(stripped, "^//%?/", "")
+	return stripped
+end
+
+local function is_win_root(root: string?): boolean
+	if root == nil then
+		return false
+	end
+	local clean_root = strip_verbatim(root)
+	return string.match(clean_root, "^%a:[/\\]") ~= nil or string.match(clean_root, "^%a:$") ~= nil
+end
+
+local function strip_win_slash(path: string): string
+	return (string.gsub(path, "^/(%a:/)", "%1"))
+end
+
 local function inside(path: string, root: string?): string?
 	if not root or root == "" then
 		return nil
 	end
 	local r = string.gsub(root, "/+$", "")
-	if string.sub(path, 1, #r + 1) ~= r .. "/" then
-		return nil
+	if string.sub(path, 1, #r + 1) == r .. "/" then
+		local rest = string.sub(path, #r + 2)
+		return if rest ~= "" then rest else nil
 	end
-	local rest = string.sub(path, #r + 2)
-	return if rest ~= "" then rest else nil
+	if is_win_root(root) then
+		local wr = string.gsub(string.gsub(strip_verbatim(root :: string), "\\", "/"), "/+$", "")
+		local wp = strip_win_slash(path)
+		if string.lower(string.sub(wp, 1, #wr + 1)) == string.lower(wr .. "/") then
+			local rest = string.sub(wp, #wr + 2)
+			return if rest ~= "" then rest else nil
+		end
+	end
+	return nil
 end
 
 function M.chip(target: string, root: string?): boolean
@@ -206,14 +232,26 @@ function M.resolve(target: string, root: string?): Resolved?
 	end
 	local file_url = string.sub(target, 1, 7) == "file://"
 	local raw = target
+	local win_abs = false
 	if file_url then
 		local rest = string.sub(target, 8)
 		if string.sub(rest, 1, 1) ~= "/" or string.find(rest, "?", 1, true) then
 			return nil
 		end
+		if string.match(rest, "^/%a:[/\\]") ~= nil then
+			rest = string.gsub(rest, "\\", "/")
+		end
 		raw = rest
 	elseif string.find(target, "://", 1, true) or string.sub(target, 1, 7) == "mailto:" then
 		return nil
+	elseif is_win_root(root) and string.match(target, "^%a:[/\\]") ~= nil then
+		win_abs = true
+		raw = "/" .. string.gsub(target, "\\", "/")
+	else
+		if is_win_root(root) and string.find(raw, "\\", 1, true) and string.match(raw, "^%a:") == nil then
+			raw = string.gsub(raw, "\\", "/")
+		end
+		raw = string.gsub(raw, "^%./+", "")
 	end
 	local p1, line1, column1, end1 = fragment(raw)
 	if not p1 then
@@ -230,14 +268,15 @@ function M.resolve(target: string, root: string?): Resolved?
 	local line, column = line1 or line2, column1 or column2
 	local end_line = if line1 then end1 else end2
 	if string.sub(path, 1, 1) == "/" then
-		if #path == 1 or string.sub(path, 1, 2) == "//" or string.sub(path, -1) == "/" or (not file_url and not string.find(file_name(path), ".", 1, true)) then
+		if #path == 1 or string.sub(path, 1, 2) == "//" or string.sub(path, -1) == "/" or (not file_url and not win_abs and not string.find(file_name(path), ".", 1, true)) then
 			return nil
 		end
 		local rel = inside(path, root)
 		if rel then
 			return { path = rel, line = line, column = column, end_line = end_line }
 		end
-		return { path = path, line = line, column = column, end_line = end_line, outside = true }
+		local outside_path = if string.match(path, "^/%a:/") then strip_win_slash(path) else path
+		return { path = outside_path, line = line, column = column, end_line = end_line, outside = true }
 	end
 	if file_url or string.sub(path, 1, 1) == "~" or string.match(path, "^%a[%w%+%-%.]*:") then
 		return nil
@@ -246,6 +285,42 @@ function M.resolve(target: string, root: string?): Resolved?
 		return nil
 	end
 	return { path = path, line = line, column = column, end_line = end_line }
+end
+
+local CODE_EXTS: { [string]: boolean } = {
+	md = true, mdx = true, markdown = true,
+	py = true, pyw = true, pyi = true,
+	rs = true,
+	ts = true, tsx = true, js = true, jsx = true, mjs = true, cjs = true,
+	json = true, jsonc = true, toml = true, yaml = true, yml = true,
+	luau = true, lua = true,
+	sh = true, bash = true, zsh = true, ps1 = true, psm1 = true, cmd = true, bat = true,
+	sql = true, html = true, htm = true, css = true, scss = true, less = true,
+	txt = true, log = true, csv = true, tsv = true, xml = true, ini = true, cfg = true, conf = true, env = true,
+	cpp = true, cc = true, cxx = true, c = true, h = true, hpp = true, hh = true,
+	go = true, java = true, kt = true, kts = true, cs = true, rb = true, php = true, swift = true, zig = true,
+	vue = true, svelte = true, astro = true, prisma = true, graphql = true, gql = true, proto = true,
+	dockerfile = true, makefile = true,
+	png = true, jpg = true, jpeg = true, gif = true, webp = true, svg = true, pdf = true,
+}
+
+function M.code_link(text: string, root: string?): string?
+	local trimmed = string.match(text, "^%s*(.-)%s*$") or ""
+	if trimmed == "" or #trimmed > 260 then
+		return nil
+	end
+	if string.find(trimmed, `[%s"'%(%)%[%]%c%*%?|<>%;=$]`) then
+		return nil
+	end
+	local r = M.resolve(trimmed, root)
+	if not r then
+		return nil
+	end
+	local ext = string.match(file_name(r.path), "%.([^%./]+)$")
+	if not ext or not CODE_EXTS[string.lower(ext)] then
+		return nil
+	end
+	return trimmed
 end
 
 return M

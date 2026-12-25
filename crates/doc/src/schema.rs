@@ -747,6 +747,105 @@ impl SessionDoc {
         Ok(())
     }
 
+    pub fn raw_message_ids(&self) -> Vec<String> {
+        let messages = self.doc.get_list("messages");
+        let len = messages.len();
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let id = match messages.get(i) {
+                Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => {
+                    match map.get("id") {
+                        Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
+                        _ => String::new(),
+                    }
+                }
+                _ => String::new(),
+            };
+            out.push(id);
+        }
+        out
+    }
+
+    pub fn rewind_truncate_from_id(
+        &self,
+        target_entry_id: &str,
+        marker: &SessionMessageEntry,
+    ) -> Result<Vec<SessionMessageEntry>, DocError> {
+        let messages = self.doc.get_list("messages");
+        let len = messages.len();
+        let mut cut_idx = None;
+        for i in 0..len {
+            if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                messages.get(i)
+                && let Some(loro::ValueOrContainer::Value(LoroValue::String(s))) = map.get("id")
+                && s.as_str() == target_entry_id
+            {
+                cut_idx = Some(i);
+                break;
+            }
+        }
+        let Some(cut_idx) = cut_idx else {
+            return Err(DocError::Schema("target entry not found".into()));
+        };
+        let mut cut_entries = Vec::with_capacity(len - cut_idx);
+        for i in cut_idx..len {
+            if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                messages.get(i)
+            {
+                let json = map.get_deep_value().to_json_value();
+                cut_entries.push(entry_from_json(json)?);
+            }
+        }
+        messages.delete(cut_idx, len - cut_idx)?;
+        let map = messages.push_container(LoroMap::new())?;
+        write_entry_scalar_fields(&map, marker)?;
+        let parts = map.insert_container("parts", LoroList::new())?;
+        for part in &marker.parts {
+            push_part(&parts, part)?;
+        }
+        self.doc.get_map("meta").insert("providerSessions", "{}")?;
+        self.commit();
+        self.forget_cached_entries();
+        Ok(cut_entries)
+    }
+
+    pub fn undo_rewind_restore(
+        &self,
+        marker_id: &str,
+        restored_entries: &[SessionMessageEntry],
+    ) -> Result<(), DocError> {
+        let messages = self.doc.get_list("messages");
+        let len = messages.len();
+        if len == 0 {
+            return Err(DocError::Schema("rewind marker is no longer at tail".into()));
+        }
+        let tail_id = match messages.get(len - 1) {
+            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => {
+                match map.get("id") {
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
+                    _ => String::new(),
+                }
+            }
+            _ => String::new(),
+        };
+        if tail_id != marker_id {
+            return Err(DocError::Schema("rewind marker is no longer at tail".into()));
+        }
+        messages.delete(len - 1, 1)?;
+        for entry in restored_entries {
+            let map = messages.push_container(LoroMap::new())?;
+            write_entry_scalar_fields(&map, entry)?;
+            let parts = map.insert_container("parts", LoroList::new())?;
+            for part in &entry.parts {
+                push_part(&parts, part)?;
+            }
+        }
+        self.doc.get_map("meta").insert("providerSessions", "{}")?;
+        self.commit();
+        self.forget_cached_entries();
+        Ok(())
+    }
+
     pub fn read_entries(&self) -> Result<Vec<SessionMessageEntry>, DocError> {
         Ok(self.read_entries_shared()?.iter().map(|e| (**e).clone()).collect())
     }
@@ -3532,6 +3631,74 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].status, SessionCommandStatus::Applied);
         assert_eq!(commands[0].payload, entry.payload);
+    }
+
+    #[test]
+    fn rewind_truncate_and_undo_round_trip_converges_across_loro_docs() {
+        let mk = |id: &str, role: MessageRole, text: &str| SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text {
+                id: format!("{id}-t"),
+                text: text.into(),
+            }],
+            created_at: 100,
+            device_id: "dev".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let a = SessionDoc::init("chat-r").unwrap();
+        for id in ["u1", "a1", "u2", "a2"] {
+            a.push_message(&mk(id, if id.starts_with('u') { MessageRole::User } else { MessageRole::Assistant }, id)).unwrap();
+        }
+        a.set_provider_session(
+            "antigravity",
+            &ProviderSessionMark {
+                session_id: "agy-old".into(),
+                cwd: "D:\\zeron".into(),
+                seen: Some("a2".into()),
+            },
+        )
+        .unwrap();
+
+        let b_doc = LoroDoc::new();
+        b_doc.import(&a.export_snapshot().unwrap()).unwrap();
+        let b = SessionDoc::from_doc(b_doc);
+        let marker = mk("rewind-op1", MessageRole::System, "[Conversation rewound]");
+        let vv = b.doc().oplog_vv();
+        let cut = a.rewind_truncate_from_id("u2", &marker).unwrap();
+        assert_eq!(cut.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["u2", "a2"]);
+        let delta = a.doc().export(ExportMode::updates(&vv)).unwrap();
+        b.doc().import(&delta).unwrap();
+        b.forget_cached_entries();
+
+        let ids_a: Vec<String> = a.read_entries().unwrap().into_iter().map(|e| e.id).collect();
+        let ids_b: Vec<String> = b.read_entries().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids_a, vec!["u1", "a1", "rewind-op1"]);
+        assert_eq!(ids_a, ids_b);
+        assert!(a.provider_sessions().is_empty());
+
+        let vv2 = b.doc().oplog_vv();
+        a.undo_rewind_restore("rewind-op1", &cut).unwrap();
+        let delta2 = a.doc().export(ExportMode::updates(&vv2)).unwrap();
+        b.doc().import(&delta2).unwrap();
+        b.forget_cached_entries();
+        assert_eq!(
+            a.read_entries().unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec!["u1", "a1", "u2", "a2"]
+        );
+        assert_eq!(
+            b.read_entries().unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec!["u1", "a1", "u2", "a2"]
+        );
+
+        let cut_all = a.rewind_truncate_from_id("u1", &marker).unwrap();
+        assert_eq!(cut_all.len(), 4);
+        assert_eq!(
+            a.read_entries().unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec!["rewind-op1"]
+        );
     }
 
     #[test]

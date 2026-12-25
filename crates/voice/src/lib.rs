@@ -11,7 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cloud;
 mod resample;
+
+pub use cloud::{
+    CloudKeyStatus, CloudModel, clear_api_key as clear_cloud_api_key, cloud_key_status,
+    cloud_models, is_configured as cloud_configured, save_api_key as save_cloud_api_key,
+};
 
 pub const MAX_SECONDS: usize = 60;
 #[derive(serde::Deserialize, Clone)]
@@ -55,13 +61,23 @@ pub fn model_for(dir: &Path) -> Option<Manifest> {
     let id = dir.file_name().and_then(|n| n.to_str())?;
     models().into_iter().find(|m| m.id == id)
 }
+pub fn cloud_model_for(dir: &Path) -> Option<&'static CloudModel> {
+    let id = dir.file_name().and_then(|n| n.to_str())?;
+    cloud::cloud_model_by_id(id)
+}
 pub fn download_size() -> u64 {
     manifest().size()
 }
 pub fn installed(dir: &Path) -> bool {
+    if cloud_model_for(dir).is_some() {
+        return cloud_configured();
+    }
     model_for(dir).is_some_and(|m| m.installed(dir))
 }
 pub fn download(dir: &Path, cancel: &AtomicBool, progress: impl FnMut(u64)) -> Result<()> {
+    if cloud_model_for(dir).is_some() {
+        bail!("Cloud speech models do not need to be downloaded")
+    }
     model_for(dir)
         .context("No such speech model")?
         .download(dir, cancel, progress)
@@ -209,12 +225,28 @@ async fn cancelled(cancel: &AtomicBool) {
     }
 }
 
+enum Backend {
+    Local {
+        session: transcribe_cpp::Session,
+        language: Option<(transcribe_cpp::LangIdSession, Vec<String>)>,
+        clean: bool,
+    },
+    Cloud(cloud::GeminiClient),
+}
+
 pub struct Recognizer {
-    session: transcribe_cpp::Session,
-    language: Option<(transcribe_cpp::LangIdSession, Vec<String>)>,
-    clean: bool,
+    backend: Backend,
 }
 impl Recognizer {
+    fn load_for_session(dir: &Path) -> Result<Self> {
+        if let Some(cm) = cloud_model_for(dir) {
+            let client = cloud::GeminiClient::for_model(cm.id, Some(cm.fallback_id))?;
+            return Ok(Self {
+                backend: Backend::Cloud(client),
+            });
+        }
+        Self::load(dir)
+    }
     pub fn load(dir: &Path) -> Result<Self> {
         if !cpu_supported() {
             bail!(CPU_UNSUPPORTED)
@@ -247,9 +279,11 @@ impl Recognizer {
             atexit(release_at_exit);
         });
         Ok(Self {
-            session,
-            language,
-            clean: m.clean,
+            backend: Backend::Local {
+                session,
+                language,
+                clean: m.clean,
+            },
         })
     }
     pub fn transcribe(&mut self, samples: Vec<f32>, rate: u32) -> Result<String> {
@@ -261,10 +295,6 @@ impl Recognizer {
         rate: u32,
         cancel: &Cancel,
     ) -> Result<String> {
-        self.session.set_cancel_token(cancel);
-        if let Some((detect, _)) = &mut self.language {
-            detect.set_cancel_token(cancel);
-        }
         if !(8_000..=192_000).contains(&rate) {
             bail!("Unsupported microphone sample rate")
         }
@@ -275,46 +305,67 @@ impl Recognizer {
             return Ok(String::new());
         }
         let samples = resample::for_model(samples, rate)?;
-        let language = self.language(&samples);
-        let transcript_style = if self.clean && CLEAN.load(Ordering::Acquire) {
-            transcribe_cpp::TranscriptStyle::Clean
-        } else {
-            transcribe_cpp::TranscriptStyle::Default
-        };
-        self.session
-            .run(
-                &samples,
-                &transcribe_cpp::RunOptions {
-                    language,
-                    transcript_style,
-                    ..Default::default()
-                },
-            )
-            .map(|r| r.text.trim().to_owned())
-            .map_err(|_| anyhow::anyhow!("Could not transcribe this recording"))
-    }
-    fn language(&mut self, pcm: &[f32]) -> Option<String> {
-        if pcm.len() >= HEARS_FROM {
-            return None;
+        match &mut self.backend {
+            Backend::Cloud(client) => client.transcribe_until(&samples, cancel),
+            Backend::Local {
+                session,
+                language,
+                clean,
+            } => {
+                session.set_cancel_token(cancel);
+                if let Some((detect, _)) = language.as_mut() {
+                    detect.set_cancel_token(cancel);
+                }
+                let language = local_language(language.as_mut(), &samples);
+                let transcript_style = if *clean && CLEAN.load(Ordering::Acquire) {
+                    transcribe_cpp::TranscriptStyle::Clean
+                } else {
+                    transcribe_cpp::TranscriptStyle::Default
+                };
+                session
+                    .run(
+                        &samples,
+                        &transcribe_cpp::RunOptions {
+                            language,
+                            transcript_style,
+                            ..Default::default()
+                        },
+                    )
+                    .map(|r| r.text.trim().to_owned())
+                    .map_err(|_| anyhow::anyhow!("Could not transcribe this recording"))
+            }
         }
-        let (detect, mine) = self.language.as_mut()?;
-        let theirs = transcribe_cpp::LangIdOptions {
-            allowed: Some(mine.clone()),
-        };
-        if mine.len() > 1
-            && let Ok(heard) = detect.run(pcm, &theirs)
-            && let Some(top) = heard.candidates.iter().find(|c| mine.contains(&c.code))
-        {
-            return Some(top.code.clone());
-        }
-        mine.first().cloned()
     }
     #[cfg(test)]
     fn speaks(&mut self, languages: &[&str]) {
-        if let Some((_, mine)) = &mut self.language {
+        if let Backend::Local {
+            language: Some((_, mine)),
+            ..
+        } = &mut self.backend
+        {
             *mine = languages.iter().map(|l| l.to_string()).collect();
         }
     }
+}
+
+fn local_language(
+    language: Option<&mut (transcribe_cpp::LangIdSession, Vec<String>)>,
+    pcm: &[f32],
+) -> Option<String> {
+    if pcm.len() >= HEARS_FROM {
+        return None;
+    }
+    let (detect, mine) = language?;
+    let theirs = transcribe_cpp::LangIdOptions {
+        allowed: Some(mine.clone()),
+    };
+    if mine.len() > 1
+        && let Ok(heard) = detect.run(pcm, &theirs)
+        && let Some(top) = heard.candidates.iter().find(|c| mine.contains(&c.code))
+    {
+        return Some(top.code.clone());
+    }
+    mine.first().cloned()
 }
 
 fn spoken(locales: impl IntoIterator<Item = String>, supported: &[String]) -> Vec<String> {
@@ -763,9 +814,13 @@ fn serve<C: Recording, M: Model>(
                 || {
                     if cached.as_ref().is_none_or(|(path, _)| *path != job.dir) {
                         cached = None;
-                        let model = load(&job.dir).context(
-                            "Could not load the model. Remove it in Settings and download again.",
-                        )?;
+                        let model = if cloud_model_for(&job.dir).is_some() {
+                            load(&job.dir)?
+                        } else {
+                            load(&job.dir).context(
+                                "Could not load the model. Remove it in Settings and download again.",
+                            )?
+                        };
                         cached = Some((job.dir.clone(), model));
                     }
                     let model = &mut cached.as_mut().unwrap().1;
@@ -813,7 +868,7 @@ impl Session {
                     &KEEP_MS,
                     &RUNNING,
                     |job| Capture::start(job.device.as_deref(), job.level.clone()),
-                    |dir| Recognizer::load(dir),
+                    |dir| Recognizer::load_for_session(dir),
                 )
             });
             tx
@@ -1058,6 +1113,23 @@ mod tests {
         std::fs::write(dir.join("verified"), m.marker()).unwrap();
         assert!(!installed(&dir));
         assert!(Recognizer::load(&dir).is_err());
+    }
+    #[test]
+    fn cloud_models_are_listed_and_local_selection_is_not_hijacked() {
+        let ids: Vec<_> = cloud_models().iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]);
+        let c31 = Path::new("models/gemini-3.1-flash-lite");
+        let c35 = Path::new("models/gemini-3.5-flash-lite");
+        let local = Path::new("models/parakeet-ultra-q8");
+        assert_eq!(cloud_model_for(c31).unwrap().name, "Gemini 3.1 Flash-Lite");
+        assert_eq!(cloud_model_for(c35).unwrap().fallback_id, "gemini-3.1-flash-lite");
+        assert!(cloud_model_for(local).is_none());
+        assert!(download(c31, &AtomicBool::new(false), |_| {}).is_err());
+        let err = Recognizer::load_for_session(local).err().unwrap().to_string();
+        assert!(
+            err.contains("damaged") || err.contains("AVX2"),
+            "expected local load error, got: {err}"
+        );
     }
 }
 

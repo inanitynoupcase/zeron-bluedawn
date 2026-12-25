@@ -285,7 +285,8 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 desktop.status_heard(status);
                 return Ok(Value::record([("latest", Value::from(latest.as_str())), ("available", Value::Bool(available))]));
             }
-            let manifest = on_tokio(async { zeron_update::fetch_latest_on(zeron_cli::DEFAULT_EDGE_URL, Channel::Stable).await })
+            let edge = zeron_update::custom_releases_url().unwrap_or(zeron_cli::DEFAULT_EDGE_URL);
+            let manifest = on_tokio(async move { zeron_update::fetch_latest_on(edge, Channel::Stable).await })
                 .await
                 .ok_or("failed")?
                 .map_err(|err| feed_outcome(&format!("{err:#}")))?;
@@ -314,6 +315,10 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     return Ok(Value::record([("version", Value::from(version.as_str()))]));
                 }
                 if matches!(*desktop.flow.borrow(), Flow::Ready { .. }) {
+                    if crate::chat::any_running() {
+                        eprintln!("zeron-zgx: updates: deferring restart while a session is active");
+                        return Err("busy".to_string());
+                    }
                     let version = desktop.install_for_restart().map_err(|message| {
                         eprintln!("zeron-zgx: updates: install failed: {message}");
                         publish();

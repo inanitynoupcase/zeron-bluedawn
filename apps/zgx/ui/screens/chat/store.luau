@@ -150,6 +150,30 @@ function M.refs(path: string, device: string?): any
 	return ui.call("chat.refs", { path = path, device = device })
 end
 
+function M.rewind_state(id: string): any
+	return ui.call("chat.rewind_state", { chat = id })
+end
+
+function M.rewind_preview(id: string, entry: string): any
+	return ui.call("chat.rewind_preview", { chat = id, entry = entry })
+end
+
+function M.rewind_apply(req: {
+	chat: string,
+	entry: string,
+	head: string,
+	epoch: number,
+	token: string,
+	revert_paths: { string },
+	op_id: string,
+}): any
+	return ui.call("chat.rewind_apply", req)
+end
+
+function M.rewind_undo(id: string, op_id: string): any
+	return ui.call("chat.rewind_undo", { chat = id, op_id = op_id })
+end
+
 function M.paste_image(): any
 	return ui.call("chat.paste_image", nil)
 end

@@ -4,6 +4,7 @@ local FileTree = require("@ds/file_tree")
 local FileViewer = require("@ds/file_viewer")
 local api = require("@app/screens/files/api")
 local prefs = require("@app/screens/settings/prefs")
+local resolve = require("@app/screens/files/resolve")
 
 local function shown(e: api.Entry): boolean
 	return prefs.show_all_files:peek() or (string.sub(e.name, 1, 1) ~= "." and not e.ignored)
@@ -45,6 +46,9 @@ export type Workspace = {
 	inflight: { [string]: boolean },
 	again: { [string]: boolean },
 	queued: { [string]: boolean },
+	ever_opened: { [string]: boolean },
+	deleted_paths: { [string]: boolean },
+	resolved_once: { [string]: boolean },
 	flush_gen: number,
 	views: { [string]: View },
 	seen: number,
@@ -271,6 +275,9 @@ function M.get(key: string, target: Target, name: string): Workspace
 		inflight = {},
 		again = {},
 		queued = {},
+		ever_opened = {},
+		deleted_paths = {},
+		resolved_once = {},
 		flush_gen = 0,
 		views = {},
 		seen = 0,
@@ -473,17 +480,216 @@ function M.relative(document: string, target: string): (string?, string?)
 end
 
 local pictures = ui.state("files_pictures", {} :: { [string]: string | false })
-local PICTURES = 32
+local PICTURES = 512
+local PICTURE_INFLIGHT = 6
 local reading: { [string]: boolean } = {}
-local function count_of(t: { [string]: any }): number
-	local n = 0
-	for _ in t do
-		n += 1
+local queued: { [string]: boolean } = {}
+local picture_queue: { { key: string, target: any, path: string, checkout: string, doc: string } } = {}
+local picture_order: { string } = {}
+local picture_doc: { [string]: string } = {}
+local picture_inflight = 0
+local pumping_pictures = false
+
+local function remember_picture(key: string, value: string | false, doc: string)
+	if pictures:peek()[key] == nil then
+		table.insert(picture_order, key)
 	end
-	return n
+	picture_doc[key] = doc
+	pictures:set_key(key, value)
+	local i = 1
+	while #picture_order > PICTURES and i <= #picture_order do
+		local old = picture_order[i]
+		if picture_doc[old] ~= doc and not reading[old] and not queued[old] then
+			table.remove(picture_order, i)
+			picture_doc[old] = nil
+			pictures:set_key(old, nil)
+		else
+			i += 1
+		end
+	end
+end
+
+local function pump_pictures()
+	if pumping_pictures then
+		return
+	end
+	pumping_pictures = true
+	while picture_inflight < PICTURE_INFLIGHT and #picture_queue > 0 do
+		local job = table.remove(picture_queue, 1)
+		if not job then
+			break
+		end
+		queued[job.key] = nil
+		reading[job.key] = true
+		picture_inflight += 1
+		api.image(job.target, job.path, job.checkout):after(function(r: any)
+			reading[job.key] = nil
+			picture_inflight -= 1
+			remember_picture(job.key, r.src, job.doc)
+			pump_pictures()
+		end, function()
+			reading[job.key] = nil
+			picture_inflight -= 1
+			remember_picture(job.key, false, job.doc)
+			pump_pictures()
+		end)
+	end
+	pumping_pictures = false
+end
+
+local function fetch_picture(key: string, target: any, path: string, checkout: string, doc: string)
+	if reading[key] or queued[key] then
+		return
+	end
+	queued[key] = true
+	table.insert(picture_queue, {
+		key = key,
+		target = target,
+		path = path,
+		checkout = checkout,
+		doc = doc,
+	})
+	pump_pictures()
+end
+
+local function strip_verbatim(path: string): string
+	local stripped = string.gsub(path, "^\\\\%?\\", "")
+	stripped = string.gsub(stripped, "^//%?/", "")
+	return stripped
+end
+
+local function decode_once(raw: string): string?
+	local bad = false
+	local out = string.gsub(raw, "%%(..)", function(h: string): string
+		local n = if string.match(h, "^%x%x$") then tonumber(h, 16) else nil
+		if not n then
+			bad = true
+			return ""
+		end
+		return string.char(n)
+	end)
+	if bad or not utf8.len(out) then
+		return nil
+	end
+	return out
+end
+
+local function strip_line_suffix(path: string): string
+	local min_colon = if string.match(path, "^%a:/") then 3 else 1
+	local before = string.match(path, "^(.*):[^:]*$")
+	if before and #before >= min_colon then
+		local last = string.sub(path, #before + 2)
+		if string.match(last, "^%d+%-%d+$") or string.match(last, "^%d+$") then
+			local before2 = string.match(before, "^(.*):[^:]*$")
+			if before2 and #before2 >= min_colon and string.match(string.sub(before, #before2 + 2), "^%d+$") then
+				return before2
+			end
+			return before
+		end
+	end
+	return path
+end
+
+local function external_path(raw: string, strip_line: boolean?): string?
+	local target = string.match(raw, "^%s*(.-)%s*$") or ""
+	if target == "" then
+		return nil
+	end
+	target = strip_verbatim(target)
+	local s: string? = nil
+	if string.sub(target, 1, 7) == "file://" then
+		local rest = string.sub(target, 8)
+		if string.sub(rest, 1, 1) ~= "/" or string.find(rest, "?", 1, true) then
+			return nil
+		end
+		if string.match(rest, "^/%a:[/\\]") ~= nil then
+			rest = string.sub(string.gsub(rest, "\\", "/"), 2)
+		end
+		s = rest
+	elseif string.find(target, "://", 1, true) or string.sub(target, 1, 7) == "mailto:" then
+		return nil
+	elseif string.match(target, "^%a:[/\\]") ~= nil then
+		s = string.gsub(target, "\\", "/")
+	elseif string.sub(target, 1, 1) == "/" and string.sub(target, 2, 2) ~= "/" then
+		s = target
+	else
+		return nil
+	end
+	local path = s :: string
+	if string.find(path, "?", 1, true) or string.find(path, "%c") then
+		return nil
+	end
+	local before_frag = string.match(path, "^([^#]*)#")
+	if before_frag then
+		path = before_frag
+	end
+	if strip_line then
+		path = strip_line_suffix(path)
+	end
+	if string.find(path, "%", 1, true) then
+		local decoded = decode_once(path)
+		if not decoded then
+			return nil
+		end
+		path = decoded
+	end
+	if path == "" or string.sub(path, -1) == "/" or string.find(path, "\\", 1, true) or string.find(path, "%c") or string.find(path, "//", 1, true) then
+		return nil
+	end
+	for part in string.gmatch(path, "[^/]+") do
+		if part == "." or part == ".." then
+			return nil
+		end
+	end
+	if string.match(path, "^%a:/") == nil and string.sub(path, 1, 1) ~= "/" then
+		return nil
+	end
+	if string.match(path, "^%a:/$") or path == "/" then
+		return nil
+	end
+	return path
+end
+
+local function inside_root(abs_path: string, root: string?): string?
+	if not root or root == "" then
+		return nil
+	end
+	local nr = string.gsub(string.gsub(strip_verbatim(root), "\\", "/"), "/+$", "")
+	if string.match(nr, "^%a:") ~= nil then
+		if string.lower(string.sub(abs_path, 1, #nr + 1)) == string.lower(nr .. "/") then
+			local rest = string.sub(abs_path, #nr + 2)
+			return if rest ~= "" then rest else nil
+		end
+	elseif string.sub(abs_path, 1, #nr + 1) == nr .. "/" then
+		local rest = string.sub(abs_path, #nr + 2)
+		return if rest ~= "" then rest else nil
+	end
+	return nil
+end
+
+function M.link_target(w: Workspace, document: string, target: string): string?
+	local abs = external_path(target, true)
+	if abs then
+		return inside_root(abs, w.target.root) or abs
+	end
+	return (M.relative(document, target))
 end
 
 function M.picture(w: Workspace, document: string, src: string): string?
+	local abs = external_path(src, false)
+	if abs and IMAGE[ext(abs)] then
+		w.revision:get()
+		if w.here:get() then
+			return abs
+		end
+		local key = `{w.key}\0{abs}`
+		local have = pictures:get()[key]
+		if have ~= nil then
+			return have or nil
+		end
+		fetch_picture(key, w.target, abs, "", `{w.key}\0{document}`)
+		return nil
+	end
 	local path = M.relative(document, src)
 	if not path or not IMAGE[ext(path)] then
 		return nil
@@ -498,16 +704,7 @@ function M.picture(w: Workspace, document: string, src: string): string?
 	if have ~= nil then
 		return have or nil
 	end
-	if not reading[key] and count_of(pictures:peek()) + count_of(reading) < PICTURES then
-		reading[key] = true
-		api.image(w.target, path, w.checkout or ""):after(function(r: any)
-			reading[key] = nil
-			pictures:set_key(key, r.src)
-		end, function()
-			reading[key] = nil
-			pictures:set_key(key, false)
-		end)
-	end
+	fetch_picture(key, w.target, path, w.checkout or "", `{w.key}\0{document}`)
 	return nil
 end
 
@@ -543,6 +740,9 @@ local function bump(w: Workspace)
 end
 
 local function absolute(w: Workspace, path: string): string?
+	if string.sub(path, 1, 1) == "/" or string.match(path, "^%a:[/\\]") ~= nil then
+		return path
+	end
 	return if w.target.root then `{w.target.root}/{path}` else nil
 end
 
@@ -632,11 +832,14 @@ local function set_meta(w: Workspace, path: string, m: Meta)
 end
 
 local function doc_from(w: Workspace, path: string, f: api.File): Doc
+	w.ever_opened[path] = true
+	w.deleted_paths[path] = nil
 	set_meta(w, path, { hash = f.hash, checkout = f.checkout, encoding = f.encoding, line_ending = f.line_ending, readonly = f.readonly })
 	local d: Doc = { path = path, state = "ready", size = f.size, absolute = absolute(w, path), status = M.git_of(w)[path] :: any }
 	if IMAGE[ext(path)] then
-		if f.here and w.target.root then
-			d.image = absolute(w, path)
+		local abs = absolute(w, path)
+		if f.here and abs then
+			d.image = abs
 		else
 			d.state = "loading"
 		end
@@ -711,12 +914,56 @@ function M.open(v: View, path: string?)
 		if mine ~= v.opening then
 			return
 		end
-		local m = string.lower(message(err))
-		local gone = string.find(m, "not found", 1, true) ~= nil or string.find(m, "no such", 1, true) ~= nil
+		local m = message(err)
+		if not resolve.is_file_not_found(m) then
+			v.doc:set({
+				path = path,
+				state = "error",
+				error = said(err),
+				absolute = absolute(w, path),
+			})
+			return
+		end
+		if w.ever_opened[path] or w.deleted_paths[path] or M.git_of(w)[path] == "deleted" then
+			v.doc:set({
+				path = path,
+				state = "gone",
+				absolute = absolute(w, path),
+			})
+			return
+		end
+		local is_peer_root = type(w.target.space) == "string" and string.sub(w.target.space, 1, 10) == "peer-root:"
+		if not is_peer_root and resolve.is_relative(path) and not w.resolved_once[path] then
+			w.resolved_once[path] = true
+			resolve.resolve_local(w.target, path, function(res)
+				if mine ~= v.opening then
+					return
+				end
+				if res.kind == "unique" and res.path then
+					w.resolved_once[res.path] = true
+					v.active:set(res.path)
+				elseif res.kind == "ambiguous" then
+					v.doc:set({
+						path = path,
+						state = "ambiguous",
+						candidates = res.matches,
+						incomplete = res.incomplete,
+						absolute = absolute(w, path),
+					})
+				else
+					v.doc:set({
+						path = path,
+						state = "missing",
+						incomplete = res.incomplete,
+						absolute = absolute(w, path),
+					})
+				end
+			end)
+			return
+		end
 		v.doc:set({
 			path = path,
-			state = if gone then "gone" else "error",
-			error = if gone then nil else said(err),
+			state = "missing",
 			absolute = absolute(w, path),
 		})
 	end)
@@ -846,6 +1093,11 @@ function M.apply(w: Workspace, frame: api.Frame, defer_flush: boolean?)
 	local has_views = next(w.views) ~= nil
 	local reread_seen: { [View]: { [string]: boolean } }? = nil
 	for _, c in frame.changes do
+		if c.kind == "removed" then
+			w.deleted_paths[c.path] = true
+		elseif c.kind == "created" or c.kind == "modified" then
+			w.deleted_paths[c.path] = nil
+		end
 		if enqueue(w, parent_of(c.path)) then
 			queued_any = true
 		end
@@ -1116,6 +1368,29 @@ end
 function M.open_external(w: Workspace, path: string)
 	api.open_external(w.target, relative(w, path)):after(function() end, function(err: any)
 		w.problem:set(trouble("files.workspace.not_opened", path, err))
+	end)
+end
+
+function M.download(w: Workspace, v: View, path: string, done: ((boolean) -> ())?)
+	local rel = relative(w, path)
+	local d = v.doc:peek()
+	local fallback_image: string? = nil
+	local fallback_text: string? = nil
+	if d and (d.path == path or d.absolute == path) then
+		fallback_image = d.image
+		if d.text and not d.truncated then
+			fallback_text = d.text
+		end
+	end
+	api.download(w.target, rel, base_name(path), fallback_text, fallback_image):after(function(res: any)
+		if done then
+			done(res ~= nil and res.cancelled ~= true)
+		end
+	end, function(err: any)
+		w.problem:set(trouble("files.workspace.not_downloaded", path, err))
+		if done then
+			done(false)
+		end
 	end)
 end
 

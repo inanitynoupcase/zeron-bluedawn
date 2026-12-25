@@ -1,6 +1,7 @@
 -- The tabs on the top bar over the page (`splits` keeps them): one for each two chats or more composed together, and one for a chat alone, which navigating replac
 
 local ds = require("@ds")
+local locale = require("@ds/locale")
 local ContextMenu = require("@ds/context_menu")
 local control = require("@ds/control")
 local SessionRow = require("@ds/session_row")
@@ -125,12 +126,11 @@ end)
 local function close(key: string)
 	local before = shown:peek()
 	local at = table.find(before, key)
-	local alone = #splits.panes(key) == 1
 	local was_showing = splits.current_key() == key
 	splits.close_tabs({ key })
 	if was_showing then
 		local after = shown:peek()
-		local next_key = if at and not alone then after[math.min(at, #after)] else nil
+		local next_key = if at and #after > 0 then after[math.min(at, #after)] else nil
 		if next_key then
 			route.open_session(face(next_key))
 		else
@@ -145,6 +145,22 @@ function M.close_showing(): boolean
 		return false
 	end
 	close(key)
+	return true
+end
+
+function M.step(by: number): boolean
+	local list = shown:peek()
+	if #list == 0 then
+		return false
+	end
+	local on_session = route.current:peek().name == "session"
+	local current = if on_session then splits.current_key() else nil
+	local at = if current then table.find(list, current) else nil
+	local i = if at then (at - 1 + by) % #list + 1 elseif by > 0 then 1 else #list
+	local target = face(list[i])
+	if not on_session or target ~= route.current:peek().session then
+		route.open_session(target)
+	end
 	return true
 end
 
@@ -609,6 +625,7 @@ function M.Strip(props: { window_x: (() -> number)?, width: (() -> number)?, sta
 				min_w = 0,
 				h = TAB_H,
 				fade_x = bands,
+				wheel_across = true,
 				ui.row {
 					ref = content,
 					relative = true,
@@ -627,6 +644,20 @@ function M.Strip(props: { window_x: (() -> number)?, width: (() -> number)?, sta
 					}),
 				},
 			}),
+			ds.IconButton {
+				id = "session-tabs-new",
+				icon = "plus",
+				label = ui.t("chat.session.new_chat"),
+				tooltip = locale.s("chat.session.new_chat"),
+				tooltip_side = "bottom",
+				size = "sm",
+				tone = "bar",
+				shrink = 0,
+				ml = "$zeron.space.hair",
+				on_click = function()
+					route.new_chat()
+				end,
+			},
 		}),
 	}
 end
