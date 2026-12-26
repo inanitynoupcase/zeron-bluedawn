@@ -165,6 +165,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_bytes(200, "text/plain; charset=utf-8", b"ok", "no-store", head_only)
         if raw_path in ("/", "/index.html"):
             return self._send_file(SITE_DIR / "index.html", "text/html; charset=utf-8", "no-cache", head_only)
+        if raw_path in ("/vi", "/vi/", "/vi.html"):
+            return self._send_file(SITE_DIR / "vi.html", "text/html; charset=utf-8", "no-cache", head_only)
+        if raw_path in ("/zh", "/zh/", "/zh.html"):
+            return self._send_file(SITE_DIR / "zh.html", "text/html; charset=utf-8", "no-cache", head_only)
         if raw_path == "/install.ps1":
             return self._send_file(SITE_DIR / "install.ps1", "text/plain; charset=utf-8", "no-cache", head_only)
         if raw_path == "/install.sh":

@@ -1,32 +1,61 @@
 ---
+import { MESSAGES, type Locale } from "../../i18n/messages.ts";
+
 interface Props {
   command: string;
+  locale?: Locale;
 }
-const { command } = Astro.props;
+const { command, locale = "en" } = Astro.props;
+const t = MESSAGES[locale];
 ---
 
 <div class="command">
   <code><span aria-hidden="true">$ </span>{command}</code>
-  <button type="button" data-copy={command} aria-label="Copy the command">
+  <button type="button" data-copy={command} data-copy-state="idle" aria-label={t.copy.ariaLabel} data-i18n-aria="copy.ariaLabel">
     <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="2"></rect><path d="M10.5 5.5v-1a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"></path></svg>
-    <span data-copy-label>Copy</span>
+    <span data-copy-label>{t.copy.idle}</span>
   </button>
 </div>
 
 <script>
-  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
+  import { MESSAGES } from "../../i18n/messages.ts";
+  import { getCurrentLocale } from "../../scripts/i18n.ts";
+
+  const timers = new WeakMap<HTMLButtonElement, number>();
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>("[data-copy]")];
+
+  const paintLabel = (button: HTMLButtonElement) => {
     const label = button.querySelector("[data-copy-label]");
+    if (!label) return;
+    const copy = MESSAGES[getCurrentLocale()].copy;
+    label.textContent = button.dataset.copyState === "copied" ? copy.copied : copy.idle;
+  };
+
+  for (const button of buttons) {
     button.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(button.dataset.copy ?? "");
       } catch {
         return;
       }
-      if (!label) return;
-      label.textContent = "Copied";
-      setTimeout(() => (label.textContent = "Copy"), 1600);
+      const prev = timers.get(button);
+      if (prev !== undefined) window.clearTimeout(prev);
+      button.dataset.copyState = "copied";
+      paintLabel(button);
+      timers.set(
+        button,
+        window.setTimeout(() => {
+          button.dataset.copyState = "idle";
+          paintLabel(button);
+          timers.delete(button);
+        }, 1600),
+      );
     });
   }
+
+  window.addEventListener("zeron:localechange", () => {
+    for (const button of buttons) paintLabel(button);
+  });
 </script>
 
 <style>
@@ -44,9 +73,12 @@ const { command } = Astro.props;
     flex: 1;
     min-width: 0;
     overflow-x: auto;
+    padding-right: 12px;
     font-size: 13.5px;
     white-space: nowrap;
     scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
   }
   code span { color: var(--text-3); user-select: none; }
   button {
@@ -60,6 +92,7 @@ const { command } = Astro.props;
     font-weight: 500;
     color: var(--text-2);
     border-radius: var(--radius-md);
+    white-space: nowrap;
     transition: background-color 0.12s, color 0.12s;
   }
   button:hover { color: var(--text); background: var(--secondary-bg); }

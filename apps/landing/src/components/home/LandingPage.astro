@@ -1,0 +1,26 @@
+---
+import type { Locale } from "../../i18n/messages.ts";
+import Base from "../../layouts/Base.astro";
+import Agents from "./Agents.astro";
+import Changes from "./Changes.astro";
+import Downloads from "./Downloads.astro";
+import Hero from "./Hero.astro";
+import Machines from "./Machines.astro";
+import Review from "./Review.astro";
+import Yours from "./Yours.astro";
+
+interface Props {
+  locale: Locale;
+}
+const { locale } = Astro.props;
+---
+
+<Base locale={locale} pageKind="home">
+  <Hero locale={locale} />
+  <Agents locale={locale} />
+  <Changes locale={locale} />
+  <Review locale={locale} />
+  <Yours locale={locale} />
+  <Machines locale={locale} />
+  <Downloads locale={locale} />
+</Base>

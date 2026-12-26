@@ -74,6 +74,21 @@ code, pre, kbd { font-family: var(--mono); }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
 }
+@media (prefers-reduced-motion: no-preference) {
+  main, .footer { transition: opacity 110ms ease-out; }
+  html[data-i18n-switching="true"] main,
+  html[data-i18n-switching="true"] .footer { opacity: 0.35; }
+}
+html:lang(zh-Hans) body {
+  font-family: var(--sans), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  line-height: 1.7;
+}
+html:lang(zh-Hans) h1,
+html:lang(zh-Hans) h2,
+html:lang(zh-Hans) .statement {
+  letter-spacing: -0.012em;
+  line-height: 1.18;
+}
 
 .wrap {
   width: 100%;

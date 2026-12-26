@@ -1,33 +1,71 @@
 ---
 import { RELEASE_NOTES_URL } from "../../data/releases.ts";
 import { SITE } from "../../data/site.ts";
+import { MESSAGES, localePath, type Locale } from "../../i18n/messages.ts";
 import Mark from "../ui/Mark.astro";
 
+interface Props {
+  locale?: Locale;
+}
+const { locale = "en" } = Astro.props;
+const t = MESSAGES[locale];
+const homeHref = localePath(locale);
+
 const columns = [
-  { name: "Build", links: [["Releases", RELEASE_NOTES_URL], ["install.ps1", "/install.ps1"], ["install.sh", "/install.sh"]] },
-  { name: "Source", links: [["GitHub", SITE.github], ["MIT License", SITE.license]] },
-  { name: "Upstream", links: [["zeron.sh", SITE.upstream], ["zeronsh/zeron", SITE.upstreamRepo]] },
+  {
+    name: t.footer.colBuild,
+    nameKey: "footer.colBuild",
+    links: [
+      { name: t.footer.releases, href: RELEASE_NOTES_URL, key: "footer.releases" },
+      { name: "install.ps1", href: "/install.ps1" },
+      { name: "install.sh", href: "/install.sh" },
+    ],
+  },
+  {
+    name: t.footer.colSource,
+    nameKey: "footer.colSource",
+    links: [
+      { name: "GitHub", href: SITE.github },
+      { name: t.footer.license, href: SITE.license, key: "footer.license" },
+    ],
+  },
+  {
+    name: t.footer.colUpstream,
+    nameKey: "footer.colUpstream",
+    links: [
+      { name: "zeron.sh", href: SITE.upstream },
+      { name: "zeronsh/zeron", href: SITE.upstreamRepo },
+    ],
+  },
 ];
 ---
 
 <footer class="footer">
   <div class="wrap inner">
     <div class="about">
-      <a class="brand" href="/" aria-label="Zeron+ home"><Mark /><span>{SITE.name}</span></a>
-      <p>Custom desktop build of Zeron for Windows x64 and macOS Apple Silicon.</p>
+      <a class="brand" href={homeHref} aria-label={t.nav.homeAria} data-home-link data-i18n-aria="nav.homeAria">
+        <Mark /><span>{SITE.name}</span>
+      </a>
+      <p data-i18n="footer.about">{t.footer.about}</p>
     </div>
     {
       columns.map((column) => (
         <div class="column">
-          <h2>{column.name}</h2>
-          <ul>{column.links.map(([name, href]) => <li><a href={href}>{name}</a></li>)}</ul>
+          <h2 data-i18n={column.nameKey}>{column.name}</h2>
+          <ul>
+            {column.links.map((link) => (
+              <li>
+                <a href={link.href} data-i18n={link.key}>{link.name}</a>
+              </li>
+            ))}
+          </ul>
         </div>
       ))
     }
   </div>
   <div class="wrap base">
-    <span>MIT License. Built on upstream zeronsh/zeron.</span>
-    <span>No commercial code-signing cert. Ed25519 manifest + SHA-256 verification.</span>
+    <span data-i18n="footer.baseLeft">{t.footer.baseLeft}</span>
+    <span data-i18n="footer.baseRight">{t.footer.baseRight}</span>
   </div>
 </footer>
 

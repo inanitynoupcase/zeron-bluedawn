@@ -1,69 +1,26 @@
 ---
-const items = [
-  {
-    area: "Rewind & revert",
-    detail:
-      "Hover any sent prompt to edit or rewind, or press Esc twice to open the picker. Truncates transcript at the host with ProviderGate replay and stores SHA-256 CAS snapshots so you can tick which changed files to revert (with Undo).",
-    scope: "Win + Mac",
-  },
-  {
-    area: "Files & preview",
-    detail:
-      "Click Windows paths, inline code, or outside-workspace images to open them in the right preview pane. Edit and save atomically in place, download a copy of text or binary files (Save Copy As), and search read-only files on other devices via peer-search-roots.json.",
-    scope: "Win + Mac",
-  },
-  {
-    area: "HTML preview",
-    detail:
-      "Serves local .html previews over scoped loopback HTTP inside WebView2 so parent-relative assets (../fonts/*.otf, ../assets/*) load without file:// CORS errors, with font/otf MIME support.",
-    scope: "Win + Mac",
-  },
-  {
-    area: "Session tabs",
-    detail:
-      "Chrome-style multi-session tab strip. Vertical mouse-wheel input scrolls long tab bars horizontally, and Ctrl+Tab cycles open tabs instead of sidebar sessions.",
-    scope: "Win + Mac",
-  },
-  {
-    area: "Antigravity & ACP",
-    detail:
-      "CLI-only multi-account switching with isolated temp HOME tokens, quota reset timers with dates when reset is over 24 hours away, and flattened grouped configOptions for ACP agents.",
-    scope: "Win + Mac",
-  },
-  {
-    area: "Voice",
-    detail:
-      "Optional Gemini AI Studio cloud dictation backend (gemini-3.1-flash-lite) in Settings -> Voice. API keys stay local on your machine.",
-    scope: "Win + Mac",
-  },
-  {
-    area: "Updater",
-    detail:
-      "Fail-closed custom feed that never falls back to edge.zeron.sh or latest.txt, verifies Ed25519 manifest signatures via ssh-keygen -Y verify, requires 64-hex SHA-256 on both OSes, and blocks restart while sessions are still running.",
-    scope: "Win + Mac",
-  },
-  {
-    area: "Windows UX",
-    detail:
-      "In-window popups (ZGX_POPUP_WINDOWS=0) to avoid blank white frames, hidden background console spawns, explicit file/image read timeouts, and WouldBlock write buffering on RPC.",
-    scope: "Windows",
-  },
-] as const;
+import { MESSAGES, type Locale } from "../../i18n/messages.ts";
+
+interface Props {
+  locale?: Locale;
+}
+const { locale = "en" } = Astro.props;
+const t = MESSAGES[locale];
 ---
 
 <section class="section" aria-labelledby="changes-title">
   <div class="wrap" id="changes">
     <h2 id="changes-title" class="statement">
-      <b>What Zeron+ adds over upstream <span data-base-version>v0.3.39</span>.</b>{" "}Same core, same data directory, unmodified Cargo.toml and Cargo.lock.
+      <b><span data-i18n="changes.statementLeadBeforeBase">{t.changes.statementLeadBeforeBase}</span><span data-base-version>v0.3.39</span><span data-i18n="changes.statementLeadAfterBase">{t.changes.statementLeadAfterBase}</span></b>{" "}<span data-i18n="changes.statementRest">{t.changes.statementRest}</span>
     </h2>
     <div class="table">
       {
-        items.map((item) => (
+        t.changes.rows.map((item, idx) => (
           <>
-            <h3>{item.area}</h3>
+            <h3 data-i18n={`changes.rows.${idx}.area`}>{item.area}</h3>
             <div class="row">
-              <p>{item.detail}</p>
-              <span class="scope">{item.scope}</span>
+              <p data-i18n={`changes.rows.${idx}.detail`}>{item.detail}</p>
+              <span class="scope" data-i18n={`changes.rows.${idx}.scope`}>{item.scope}</span>
             </div>
           </>
         ))

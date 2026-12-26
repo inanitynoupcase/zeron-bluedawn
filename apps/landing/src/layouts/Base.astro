@@ -3,27 +3,49 @@ import { Font } from "astro:assets";
 import Footer from "../components/site/Footer.astro";
 import Nav from "../components/site/Nav.astro";
 import { SITE } from "../data/site.ts";
+import { LOCALES, MESSAGES, htmlLang, localePath, type Locale } from "../i18n/messages.ts";
 import "../styles/global.css";
 
 interface Props {
+  locale?: Locale;
+  pageKind?: "home" | "404";
   title?: string;
   description?: string;
   downloads?: string;
-  telemetry?: boolean;
 }
-const { title = SITE.title, description = SITE.description, downloads, telemetry = false } = Astro.props;
-const canonical = new URL(Astro.url.pathname, Astro.site);
+const {
+  locale = "en",
+  pageKind = "home",
+  downloads,
+} = Astro.props;
+const t = MESSAGES[locale];
+const title = Astro.props.title ?? t.site.title;
+const description = Astro.props.description ?? t.site.description;
+const canonical =
+  pageKind === "home"
+    ? new URL(localePath(locale), Astro.site)
+    : new URL(Astro.url.pathname, Astro.site);
 const image = new URL("/assets/og.png", Astro.site);
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang={htmlLang(locale)} data-locale={locale} data-page={pageKind}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonical} />
+    {
+      pageKind === "home" && (
+        <>
+          {LOCALES.map((code) => (
+            <link rel="alternate" hreflang={htmlLang(code)} href={new URL(localePath(code), Astro.site)} />
+          ))}
+          <link rel="alternate" hreflang="x-default" href={new URL("/", Astro.site)} />
+        </>
+      )
+    }
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content={SITE.name} />
     <meta property="og:url" content={canonical} />
@@ -40,10 +62,11 @@ const image = new URL("/assets/og.png", Astro.site);
     <Font cssVariable="--font-mono" />
   </head>
   <body>
-    <Nav downloads={downloads} />
+    <Nav locale={locale} pageKind={pageKind} downloads={downloads} />
     <main><slot /></main>
-    <Footer />
+    <Footer locale={locale} />
     <script>
+      import "../scripts/i18n.ts";
       import "../scripts/downloads.ts";
     </script>
   </body>

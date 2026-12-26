@@ -7,10 +7,17 @@ import {
   WIN_INSTALL_COMMAND,
   type BuildId,
 } from "../../data/releases.ts";
+import { MESSAGES, type Locale } from "../../i18n/messages.ts";
 import { buildUrl } from "../../lib/downloads.ts";
 import Button from "../ui/Button.astro";
 import CopyCommand from "../ui/CopyCommand.astro";
 import PlatformMark from "../ui/PlatformMark.astro";
+
+interface Props {
+  locale?: Locale;
+}
+const { locale = "en" } = Astro.props;
+const t = MESSAGES[locale];
 
 const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILDS)[BuildId]][];
 ---
@@ -20,30 +27,30 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
     <div class="head">
       <div>
         <h2 id="downloads-title" class="statement">
-          <b>Download Zeron+.</b> Free, open source builds for Windows x64 and macOS Apple Silicon.
+          <b data-i18n="downloads.statementLead">{t.downloads.statementLead}</b>{" "}<span data-i18n="downloads.statementRest">{t.downloads.statementRest}</span>
         </h2>
-        <p class="lead version" hidden>Latest release is <span data-release-version></span> (base <span data-base-version>v0.3.39</span>).</p>
+        <p class="lead version" hidden>
+          <span data-i18n="downloads.versionBefore">{t.downloads.versionBefore}</span><span data-release-version></span><span data-i18n="downloads.versionMid">{t.downloads.versionMid}</span><span data-base-version>v0.3.39</span><span data-i18n="downloads.versionAfter">{t.downloads.versionAfter}</span>
+        </p>
       </div>
-      <Button id="closing-download" href={RELEASE_NOTES_URL} size="lg" data-release-notes>All releases</Button>
+      <Button id="closing-download" href={RELEASE_NOTES_URL} size="lg" data-release-notes data-i18n="downloads.allReleases">{t.downloads.allReleases}</Button>
     </div>
 
     <div class="table">
-      <h3>Quick install</h3>
+      <h3 data-i18n="downloads.quickInstall">{t.downloads.quickInstall}</h3>
       <div class="stack">
         <div class="cmd-block">
-          <span class="cmd-label">Windows x64 (PowerShell, no admin needed)</span>
-          <CopyCommand command={WIN_INSTALL_COMMAND} />
+          <span class="cmd-label" data-i18n="downloads.winCmdLabel">{t.downloads.winCmdLabel}</span>
+          <CopyCommand command={WIN_INSTALL_COMMAND} locale={locale} />
         </div>
         <div class="cmd-block">
-          <span class="cmd-label">macOS 13+ Apple Silicon (Terminal)</span>
-          <CopyCommand command={MAC_INSTALL_COMMAND} />
+          <span class="cmd-label" data-i18n="downloads.macCmdLabel">{t.downloads.macCmdLabel}</span>
+          <CopyCommand command={MAC_INSTALL_COMMAND} locale={locale} />
         </div>
-        <p class="hint">
-          Recommended: downloads over HTTPS without browser quarantine flags, verifies the Ed25519 manifest signature and SHA-256 checksum, and keeps existing sessions and settings intact.
-        </p>
+        <p class="hint" data-i18n="downloads.quickHint">{t.downloads.quickHint}</p>
       </div>
 
-      <h3>Direct files</h3>
+      <h3 data-i18n="downloads.directFiles">{t.downloads.directFiles}</h3>
       <ul>
         {
           builds.map(([id, build]) => (
@@ -51,44 +58,42 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
               <PlatformMark platform={build.platform} />
               <div class="file-meta">
                 <span class="name">{build.name}</span>
-                <span class="detail">{build.detail}</span>
+                <span class="detail" data-i18n={`downloads.builds.${id}.detail`}>{t.downloads.builds[id].detail}</span>
                 <span class="size" data-asset-size={id}></span>
               </div>
-              <Button tone="secondary" size="sm" href={buildUrl(id)} data-asset-key={id}>Download</Button>
+              <Button tone="secondary" size="sm" href={buildUrl(id)} data-asset-key={id} data-i18n="downloads.downloadBtn">{t.downloads.downloadBtn}</Button>
             </li>
           ))
         }
       </ul>
 
-      <h3>Scenarios</h3>
+      <h3 data-i18n="downloads.scenarios">{t.downloads.scenarios}</h3>
       <div class="stack scenarios">
         <div>
-          <strong>Fresh install.</strong>
-          <p>Windows installs per-user to <code>%LOCALAPPDATA%\Programs\Zeron</code> with Start Menu shortcut and <code>zeron://</code> handler. macOS installs to <code>/Applications/Zeron.app</code> (falling back to <code>~/Applications</code> if needed). Linux and Intel Mac users can build from source with <code>cargo build --release --locked</code>.</p>
+          <strong data-i18n="downloads.freshTitle">{t.downloads.freshTitle}</strong>
+          <p data-i18n-html="downloads.freshBodyHtml" set:html={t.downloads.freshBodyHtml} />
         </div>
         <div>
-          <strong>Already on stock zeron.sh or an older custom build.</strong>
-          <p>Keeps the same Windows AppId so it updates in place without duplicate installs or database conflicts. On Windows, if Zeron is open, <code>install.ps1</code> hot-swaps files without killing active sessions and asks you to restart when idle. Existing Beta channel selections still resolve via <code>/beta/manifest.json</code>. All user data stays in <code>%LOCALAPPDATA%\Zeron</code> or <code>~/Library/Application Support/Zeron</code>.</p>
+          <strong data-i18n="downloads.existingTitle">{t.downloads.existingTitle}</strong>
+          <p data-i18n-html="downloads.existingBodyHtml" set:html={t.downloads.existingBodyHtml} />
         </div>
         <div>
-          <strong>Return to stock Zeron.</strong>
-          <p>Download the official installer from <a class="inline-link" href="https://zeron.sh">zeron.sh</a> and install over the existing app. Your sessions, accounts, MCP servers, and settings remain untouched.</p>
+          <strong data-i18n="downloads.revertTitle">{t.downloads.revertTitle}</strong>
+          <p data-i18n-html="downloads.revertBodyHtml" set:html={t.downloads.revertBodyHtml} />
         </div>
       </div>
 
-      <h3>Signing &amp; checksums</h3>
+      <h3 data-i18n="downloads.signing">{t.downloads.signing}</h3>
       <div class="stack">
-        <p class="hint">
-          No commercial code-signing cert is used (Windows is unsigned, macOS is ad-hoc signed). For manual downloads: on Windows click <em>More info</em>, then <em>Run anyway</em> once; subsequent in-app updates do not trigger SmartScreen. On macOS, drag <code>Zeron.app</code> to Applications and run <code>xattr -dr com.apple.quarantine /Applications/Zeron.app</code>. macOS may prompt again for Microphone or Keychain access after ad-hoc updates.
-        </p>
-        <p class="fp">Ed25519 fingerprint: <code data-pubkey-fp>{PUBKEY_FINGERPRINT}</code></p>
+        <p class="hint" data-i18n-html="downloads.signingBodyHtml" set:html={t.downloads.signingBodyHtml} />
+        <p class="fp"><span data-i18n="downloads.fpLabel">{t.downloads.fpLabel}</span> <code data-pubkey-fp>{PUBKEY_FINGERPRINT}</code></p>
         <ul class="sums" data-checksums>
-          <li><p class="hint">Live SHA-256 checksums load from <code>/release-info.json</code> or see <a class="inline-link" href={RELEASE_NOTES_URL} data-release-notes>GitHub Releases</a>.</p></li>
+          <li><p class="hint" data-checksum-fallback data-i18n-html="downloads.checksumFallbackHtml" set:html={t.downloads.checksumFallbackHtml} /></li>
         </ul>
       </div>
     </div>
 
-    <p class="notes"><a href={RELEASE_NOTES_URL} data-release-notes>Release notes and checksums</a></p>
+    <p class="notes"><a href={RELEASE_NOTES_URL} data-release-notes data-i18n="downloads.releaseNotes">{t.downloads.releaseNotes}</a></p>
   </div>
 </section>
 
@@ -107,12 +112,12 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
   .cmd-block { display: flex; flex-direction: column; gap: 6px; }
   .cmd-label { font-size: 13px; color: var(--text-3); }
   .hint { font-size: 14px; line-height: 1.55; color: var(--text-3); max-width: 64ch; }
-  .hint code, .scenarios code, .fp code { font-size: 12.5px; color: var(--text-2); }
+  .hint :global(code), .scenarios :global(code), .fp code { font-size: 12.5px; color: var(--text-2); }
   .fp { font-size: 13px; color: var(--text-3); overflow-wrap: anywhere; }
   .scenarios strong { font-size: 14.5px; font-weight: 550; color: var(--text); }
   .scenarios p { margin-top: 4px; font-size: 14px; line-height: 1.55; color: var(--text-2); max-width: 64ch; }
-  .inline-link { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
-  .inline-link:hover { color: var(--text); }
+  .scenarios :global(.inline-link), .sums :global(.inline-link) { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+  .scenarios :global(.inline-link:hover), .sums :global(.inline-link:hover) { color: var(--text); }
   ul:not(.sums) li { display: flex; align-items: center; gap: 12px; min-height: 44px; padding-block: 10px; }
   ul:not(.sums) li + li { border-top: 1px solid var(--line); }
   .file-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; flex: 1; min-width: 0; }

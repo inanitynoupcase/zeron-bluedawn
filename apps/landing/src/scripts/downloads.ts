@@ -1,17 +1,29 @@
-import { DESKTOP_BUILDS } from "../data/releases.ts";
+import { MESSAGES } from "../i18n/messages.ts";
 import { detectTarget, matchAssetId } from "../lib/downloads.ts";
+import { getCurrentLocale } from "./i18n.ts";
 
 const target = detectTarget(navigator);
-if (target.kind === "desktop") {
-  const build = DESKTOP_BUILDS[target.build];
+
+function applyDownloadLabels(): void {
+  const t = MESSAGES[getCurrentLocale()];
   for (const link of document.querySelectorAll<HTMLAnchorElement>("[data-download]")) {
-    link.dataset.os = target.build;
-    link.title = build.hint;
-    link.setAttribute("aria-label", `${build.label} (${build.hint})`);
     const text = link.querySelector("[data-download-label]");
-    if (text && link.dataset.download === "long") text.textContent = build.label;
+    if (target.kind === "desktop") {
+      const build = t.downloads.builds[target.build];
+      link.dataset.os = target.build;
+      link.title = build.hint;
+      link.setAttribute("aria-label", `${build.label} (${build.hint})`);
+      if (text) {
+        text.textContent = link.dataset.download === "long" ? build.label : t.nav.download;
+      }
+    } else if (text) {
+      text.textContent = link.dataset.download === "long" ? t.downloads.downloadBtn : t.nav.download;
+    }
   }
 }
+
+applyDownloadLabels();
+window.addEventListener("zeron:localechange", applyDownloadLabels);
 
 interface ReleaseArtifact {
   name: string;
@@ -60,7 +72,10 @@ fetch("/release-info.json", { credentials: "omit", cache: "no-store" })
     if (!Array.isArray(info.artifacts)) return;
 
     const checksumList = document.querySelector<HTMLElement>("[data-checksums]");
-    if (checksumList) checksumList.textContent = "";
+    if (checksumList) {
+      checksumList.textContent = "";
+      checksumList.dataset.checksumsLoaded = "true";
+    }
 
     for (const artifact of info.artifacts) {
       const id = matchAssetId(artifact.name);

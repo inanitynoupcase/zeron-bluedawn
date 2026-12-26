@@ -1,0 +1,121 @@
+---
+// Adapted from https://microinteractions.dev/tab-indicator/
+import { LOCALES, LOCALE_META, MESSAGES, type Locale } from "../../i18n/messages.ts";
+
+interface Props {
+  locale: Locale;
+}
+const { locale } = Astro.props;
+const t = MESSAGES[locale];
+---
+
+<div class="lang-switch" role="radiogroup" aria-label={t.nav.langAria} data-lang-switcher data-i18n-aria="nav.langAria">
+  {LOCALES.map((code) => {
+    const meta = LOCALE_META[code];
+    const active = code === locale;
+    return (
+      <button
+        type="button"
+        role="radio"
+        class="lang-btn"
+        data-lang={code}
+        aria-checked={active ? "true" : "false"}
+        tabindex={active ? "0" : "-1"}
+        aria-label={meta.nativeName}
+        title={meta.nativeName}
+      >
+        <span class="lang-label" data-text={meta.label}><span>{meta.label}</span></span>
+      </button>
+    );
+  })}
+  <span class="lang-line" aria-hidden="true"></span>
+</div>
+
+<style>
+  .lang-switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 32px;
+    padding: 0 2px;
+    margin-left: 4px;
+  }
+  .lang-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    padding: 0 7px;
+    font-size: 12.5px;
+    font-weight: 400;
+    line-height: 1;
+    color: var(--text-3);
+    border-radius: var(--radius-md);
+  }
+  .lang-btn::before {
+    content: "";
+    position: absolute;
+    inset: -6px -1px;
+  }
+  @media (pointer: coarse) {
+    .lang-btn::before { inset: -8px -1px; }
+  }
+  .lang-label { display: inline-grid; }
+  .lang-label > span { grid-area: 1 / 1; text-align: left; }
+  .lang-label::after {
+    content: attr(data-text);
+    grid-area: 1 / 1;
+    font-weight: 600;
+    visibility: hidden;
+    height: 0;
+    overflow: hidden;
+    user-select: none;
+    pointer-events: none;
+  }
+  .lang-btn[aria-checked="true"] {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .lang-btn[aria-checked="true"]::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--text);
+  }
+  .lang-switch[data-ready] .lang-btn[aria-checked="true"]::after { display: none; }
+  @media (hover: hover) and (pointer: fine) {
+    .lang-btn:hover {
+      color: var(--text);
+      background: var(--hover);
+    }
+  }
+  .lang-btn:focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 2px;
+  }
+  .lang-line {
+    position: absolute;
+    left: 0;
+    bottom: 1px;
+    width: 1px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--text);
+    transform-origin: 0 0;
+    pointer-events: none;
+    opacity: 0;
+  }
+  .lang-switch[data-ready] .lang-line {
+    opacity: 1;
+    transition: transform 250ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .lang-switch[data-ready] .lang-line { transition: none; }
+  }
+</style>

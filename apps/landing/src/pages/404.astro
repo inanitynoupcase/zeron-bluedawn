@@ -1,13 +1,16 @@
 ---
 import Button from "../components/ui/Button.astro";
+import { MESSAGES } from "../i18n/messages.ts";
 import Base from "../layouts/Base.astro";
+
+const t = MESSAGES.en;
 ---
 
-<Base title="Page not found | Zeron+" downloads="/#downloads">
+<Base locale="en" pageKind="404" title={t.notFound.pageTitle} downloads="/#downloads">
   <div class="wrap missing">
-    <h1>There is no page here</h1>
-    <p class="lead">The link may be old, or the address mistyped.</p>
-    <Button href="/" tone="secondary" size="lg">Back to Zeron+</Button>
+    <h1 data-i18n="notFound.title">{t.notFound.title}</h1>
+    <p class="lead" data-i18n="notFound.lead">{t.notFound.lead}</p>
+    <Button href="/" tone="secondary" size="lg" data-home-link data-i18n="notFound.back">{t.notFound.back}</Button>
   </div>
 </Base>
 

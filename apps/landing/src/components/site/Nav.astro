@@ -1,35 +1,45 @@
 ---
 import { SITE } from "../../data/site.ts";
+import { MESSAGES, localePath, type Locale } from "../../i18n/messages.ts";
 import Button from "../ui/Button.astro";
 import Mark from "../ui/Mark.astro";
 import GitHubStars from "./GitHubStars.astro";
+import LangSwitcher from "./LangSwitcher.astro";
 
 interface Props {
+  locale?: Locale;
+  pageKind?: "home" | "404";
   downloads?: string;
 }
-const { downloads = "#downloads" } = Astro.props;
+const { locale = "en", pageKind = "home", downloads = "#downloads" } = Astro.props;
+const t = MESSAGES[locale];
+const homeHref = localePath(locale);
+const changesHref = pageKind === "home" ? "#changes" : `${homeHref}#changes`;
 ---
 
 <header class="nav">
   <div class="wrap inner">
-    <a class="brand" href="/" aria-label="Zeron+ home"><Mark /><span>{SITE.name}</span></a>
-    <nav class="links" aria-label="Zeron+ links">
-      <a class="link" href="/#changes">Changes</a>
+    <a class="brand" href={homeHref} aria-label={t.nav.homeAria} data-home-link data-i18n-aria="nav.homeAria">
+      <Mark /><span>{SITE.name}</span>
+    </a>
+    <nav class="links" aria-label={t.nav.linksAria} data-i18n-aria="nav.linksAria">
+      <a class="link link-changes" href={changesHref} data-changes-link data-i18n="nav.changes">{t.nav.changes}</a>
       <a class="link" href={SITE.github} aria-label="GitHub">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"></path></svg>
         <GitHubStars />
       </a>
-      <Button id="nav-download" href={downloads} size="sm" data-download="short"><span data-download-label>Download</span></Button>
+      <LangSwitcher locale={locale} />
+      <Button id="nav-download" href={downloads} size="sm" data-download="short"><span data-download-label>{t.nav.download}</span></Button>
     </nav>
   </div>
 </header>
 
 <style>
   .nav { position: relative; z-index: 2; height: var(--nav-height); }
-  .inner { display: flex; align-items: center; justify-content: space-between; height: 100%; }
-  .brand { display: inline-flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .inner { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 100%; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; flex: none; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
   .brand :global(.mark) { height: 15px; }
-  .links { display: flex; align-items: center; gap: 4px; }
+  .links { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .link {
     display: inline-flex;
     align-items: center;
@@ -39,9 +49,14 @@ const { downloads = "#downloads" } = Astro.props;
     font-size: 13.5px;
     color: var(--text-2);
     border-radius: var(--radius-lg);
+    white-space: nowrap;
     transition: color 0.12s, background-color 0.12s;
   }
   .link:hover { color: var(--text); background: var(--hover); }
   .link svg { width: 17px; height: 17px; fill: currentColor; }
   .links :global(.button) { margin-left: 8px; }
+  @media (max-width: 560px) {
+    .link-changes { display: none; }
+    .links :global(.button) { margin-left: 4px; }
+  }
 </style>

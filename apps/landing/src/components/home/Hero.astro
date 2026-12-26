@@ -1,22 +1,27 @@
 ---
 import { SITE } from "../../data/site.ts";
+import { MESSAGES, type Locale } from "../../i18n/messages.ts";
 import SessionWindow from "../app/SessionWindow.astro";
 import GitHubStars from "../site/GitHubStars.astro";
 import Button from "../ui/Button.astro";
 import Icon from "../ui/Icon.astro";
+
+interface Props {
+  locale?: Locale;
+}
+const { locale = "en" } = Astro.props;
+const t = MESSAGES[locale];
 ---
 
 <section class="hero">
   <div class="wrap">
-    <h1 class="rise">Zeron+, built for daily desktop work</h1>
+    <h1 class="rise" data-i18n="hero.title">{t.hero.title}</h1>
     <p class="lead rise" style="--i:1">
-      A public fork of Zeron <span data-base-version>v0.3.39</span> for Windows x64 and macOS Apple Silicon.
-      Adds prompt rewind with file revert, in-pane file editing, loopback HTML preview, Chrome-style tabs,
-      CLI-only Antigravity accounts, and Ed25519-signed updates.
+      <span data-i18n="hero.leadBeforeBase">{t.hero.leadBeforeBase}</span><span data-base-version>v0.3.39</span><span data-i18n="hero.leadAfterBase">{t.hero.leadAfterBase}</span>
     </p>
     <div class="actions rise" style="--i:2">
-      <Button id="hero-download" href="#downloads" size="lg" data-download="long"><span data-download-label>Download</span></Button>
-      <a class="star" href={SITE.github}>View source on GitHub <GitHubStars /><Icon name="alt-arrow-right" size={12} /></a>
+      <Button id="hero-download" href="#downloads" size="lg" data-download="long"><span data-download-label>{t.nav.download}</span></Button>
+      <a class="star" href={SITE.github}><span data-i18n="hero.github">{t.hero.github}</span> <GitHubStars /><Icon name="alt-arrow-right" size={12} /></a>
     </div>
   </div>
   <div class="visual rise" style="--i:4">
