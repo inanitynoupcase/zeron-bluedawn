@@ -1,12 +1,11 @@
 export const SITE = {
-  name: "Zeron",
-  title: "Zeron: the open source workspace for your coding agents",
+  name: "Zeron+",
+  title: "Zeron+: custom desktop build of Zeron",
   description:
-    "Zeron runs Claude Code, Codex, Cursor and other coding agents on your own machines, in one native app you can pick up from any device.",
-  github: "https://github.com/zeronsh/zeron",
-  githubApi: "https://api.github.com/repos/zeronsh/zeron",
-  discord: "https://discord.gg/rnynTdgZ24",
-  sponsor: "https://github.com/sponsors/zeronsh",
-  license: "https://github.com/zeronsh/zeron/blob/main/LICENSE",
-  company: "1499487 B.C. LTD.",
+    "Zeron+ builds on upstream Zeron v0.3.39 for Windows x64 and macOS Apple Silicon with prompt rewind, file editing, loopback HTML preview, Chrome-style tabs, CLI-only Antigravity accounts, and Ed25519-signed updates.",
+  github: "https://github.com/inanitynoupcase/zeron-plus",
+  githubApi: "https://api.github.com/repos/inanitynoupcase/zeron-plus",
+  license: "https://github.com/inanitynoupcase/zeron-plus/blob/main/LICENSE",
+  upstream: "https://zeron.sh",
+  upstreamRepo: "https://github.com/zeronsh/zeron",
 } as const;

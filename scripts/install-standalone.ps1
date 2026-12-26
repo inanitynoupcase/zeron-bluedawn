@@ -1,6 +1,6 @@
 param(
     [string]$InstallDir = 'D:\Zeron',
-    [string]$Repo = 'inanitynoupcase/zeron-bluedawn',
+    [string]$Repo = 'inanitynoupcase/zeron-plus',
     [string]$Tag = '',
     [string]$ArchivePath = '',
     [string]$ExpectedSha256 = '',

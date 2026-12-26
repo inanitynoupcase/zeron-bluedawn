@@ -1,0 +1,116 @@
+---
+const items = [
+  {
+    area: "Rewind & revert",
+    detail:
+      "Hover any sent prompt to edit or rewind, or press Esc twice to open the picker. Truncates transcript at the host with ProviderGate replay and stores SHA-256 CAS snapshots so you can tick which changed files to revert (with Undo).",
+    scope: "Win + Mac",
+  },
+  {
+    area: "Files & preview",
+    detail:
+      "Click Windows paths, inline code, or outside-workspace images to open them in the right preview pane. Edit and save atomically in place, download a copy of text or binary files (Save Copy As), and search read-only files on other devices via peer-search-roots.json.",
+    scope: "Win + Mac",
+  },
+  {
+    area: "HTML preview",
+    detail:
+      "Serves local .html previews over scoped loopback HTTP inside WebView2 so parent-relative assets (../fonts/*.otf, ../assets/*) load without file:// CORS errors, with font/otf MIME support.",
+    scope: "Win + Mac",
+  },
+  {
+    area: "Session tabs",
+    detail:
+      "Chrome-style multi-session tab strip. Vertical mouse-wheel input scrolls long tab bars horizontally, and Ctrl+Tab cycles open tabs instead of sidebar sessions.",
+    scope: "Win + Mac",
+  },
+  {
+    area: "Antigravity & ACP",
+    detail:
+      "CLI-only multi-account switching with isolated temp HOME tokens, quota reset timers with dates when reset is over 24 hours away, and flattened grouped configOptions for ACP agents.",
+    scope: "Win + Mac",
+  },
+  {
+    area: "Voice",
+    detail:
+      "Optional Gemini AI Studio cloud dictation backend (gemini-3.1-flash-lite) in Settings -> Voice. API keys stay local on your machine.",
+    scope: "Win + Mac",
+  },
+  {
+    area: "Updater",
+    detail:
+      "Fail-closed custom feed that never falls back to edge.zeron.sh or latest.txt, verifies Ed25519 manifest signatures via ssh-keygen -Y verify, requires 64-hex SHA-256 on both OSes, and blocks restart while sessions are still running.",
+    scope: "Win + Mac",
+  },
+  {
+    area: "Windows UX",
+    detail:
+      "In-window popups (ZGX_POPUP_WINDOWS=0) to avoid blank white frames, hidden background console spawns, explicit file/image read timeouts, and WouldBlock write buffering on RPC.",
+    scope: "Windows",
+  },
+] as const;
+---
+
+<section class="section" aria-labelledby="changes-title">
+  <div class="wrap" id="changes">
+    <h2 id="changes-title" class="statement">
+      <b>What Zeron+ adds over upstream <span data-base-version>v0.3.39</span>.</b>{" "}Same core, same data directory, unmodified Cargo.toml and Cargo.lock.
+    </h2>
+    <div class="table">
+      {
+        items.map((item) => (
+          <>
+            <h3>{item.area}</h3>
+            <div class="row">
+              <p>{item.detail}</p>
+              <span class="scope">{item.scope}</span>
+            </div>
+          </>
+        ))
+      }
+    </div>
+  </div>
+</section>
+
+<style>
+  .table {
+    display: grid;
+    grid-template-columns: minmax(150px, 0.3fr) minmax(0, 1fr);
+    margin-top: clamp(32px, 4vw, 48px);
+    border-top: 1px solid var(--line);
+  }
+  .table > * {
+    padding-block: 20px;
+    border-bottom: 1px solid var(--line);
+  }
+  .table h3 {
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--text);
+    padding-right: 16px;
+  }
+  .row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px 28px;
+  }
+  .row p {
+    font-size: 14.5px;
+    line-height: 1.55;
+    color: var(--text-2);
+    max-width: 62ch;
+  }
+  .scope {
+    flex: none;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+  @media (max-width: 720px) {
+    .table { grid-template-columns: minmax(0, 1fr); }
+    .table h3 { padding-bottom: 4px; border-bottom: 0; }
+    .row { flex-direction: column; padding-top: 0; gap: 8px; }
+  }
+</style>

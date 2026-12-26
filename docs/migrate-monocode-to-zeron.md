@@ -35,9 +35,9 @@
 
 ---
 
-## 2. Phase 1 — Cài Zeron Custom `v0.3.39` (không cần Tailscale)
+## 2. Phase 1: Cài Zeron+ `v0.3.39` (không cần Tailscale)
 
-Gói prebuilt public release: `inanitynoupcase/zeron-bluedawn` (Windows x64 & macOS Apple Silicon).
+Gói prebuilt public release: `inanitynoupcase/zeron-plus` (Windows x64 & macOS Apple Silicon).
 
 Cách nhanh nhất (không dính SmartScreen / Gatekeeper):
 - **Windows:** `irm https://zeron.bluedawn.cloud/install.ps1 | iex`
@@ -55,11 +55,11 @@ Write-Output "VERIFY_EXIT=$($p.ExitCode)"
 Get-Content 'D:\Zeron\zeron-update.json'   # phải trỏ https://zeron.bluedawn.cloud/win
 ```
 
-> **Linux / Intel Mac:** clone public repo `inanitynoupcase/zeron-bluedawn` và build bằng `cargo build --release --locked`.
+> **Linux / Intel Mac:** clone public repo `inanitynoupcase/zeron-plus` và build bằng `cargo build --release --locked`.
 
 ---
 
-## 3. Phase 2 — Backup & Export toàn bộ dữ liệu MonoCode
+## 3. Phase 2: Backup & Export toàn bộ dữ liệu MonoCode
 
 1. **Đóng MonoCode** (nếu được) để DB flush sạch WAL. Script bên dưới vẫn dùng `sqlite3.backup()` nên an toàn ngay cả khi DB đang ở chế độ WAL.
 2. Tạo thư mục `D:\Zeron-Migration\`, lưu script Python 3 (stdlib-only, không cần `pip install`) bên dưới thành `D:\Zeron-Migration\export_monocode.py` rồi chạy:
@@ -611,7 +611,7 @@ def export_mcp_inventory(out_dir: Path) -> None:
                     k for k in cfg.keys() if SECRET_KEY_RE.search(k) or k in ("env", "headers", "environment")
                 ]
                 note = f" (has redacted fields: {', '.join(sorted(redacted_keys))})" if redacted_keys else ""
-                lines.append(f"- `{name}` — transport=`{transport}`{note}")
+                lines.append(f"- `{name}`: transport=`{transport}`{note}")
             lines.append("")
         else:
             lines.append("- _(không thấy key `mcpServers` / `mcp`)_\n")
@@ -675,7 +675,7 @@ if __name__ == "__main__":
 
 ---
 
-## 4. Phase 3 — Nạp sang Zeron Custom
+## 4. Phase 3: Nạp sang Zeron+
 
 1. **Khởi động & đăng nhập Zeron:**
    - Chạy `D:\Zeron\Launch-Zeron.cmd` (đã set `ZERON_AUTO_UPDATE=0`).
@@ -699,12 +699,12 @@ if __name__ == "__main__":
    - Nếu muốn gom vào Zeron MCP local store dùng chung nhiều harness: thêm qua `Settings -> MCP` (hoặc khi Zeron đã tắt, ghi schema `version: 1` vào `%LOCALAPPDATA%\Zeron\orgs\<org_id>\<user_id>\mcp-local-servers.json`, với `transport`: `"stdio"|"http"|"sse"`, `authKind`: `"none"|"bearer"|"headers"|"oauth"`).
 5. **Tiếp tục lịch sử chat từ MonoCode:**
    - **Cách nhanh (không cần Rust):** tạo chat mới trong đúng project ở Zeron và trỏ agent đọc file Markdown tương ứng trong `D:\Zeron-Migration\sessions\`. Với phiên cần giữ context gốc của CLI, mở terminal chạy `claude --resume <provider_session_id>` hoặc `codex resume <provider_session_id>` (ID có sẵn trong `sessions-manifest.json`).
-   - **Cách đưa thẳng vào sidebar Zeron (tùy chọn, cần Rust + repo `inanitynoupcase/zeron-bluedawn`):** tham khảo `crates/engine/examples/import_monocode.rs` hoặc `import_agy.rs` để import vào `docs.sqlite3` khi Zeron đã tắt.
+   - **Cách đưa thẳng vào sidebar Zeron (tùy chọn, cần Rust + repo `inanitynoupcase/zeron-plus`):** tham khảo `crates/engine/examples/import_monocode.rs` hoặc `import_agy.rs` để import vào `docs.sqlite3` khi Zeron đã tắt.
 6. **Voice Gemini (tùy chọn):** mở `Settings -> Voice`, chọn model `gemini-3.1-flash-lite` và nhập Gemini API key (Zeron tự lưu tại `%LOCALAPPDATA%\Zeron\voice-gemini-key`).
 
 ---
 
-## 5. Phase 4 — Checklist kiểm tra trước khi báo xong
+## 5. Phase 4: Checklist kiểm tra trước khi báo xong
 
 - [ ] `D:\Zeron\zeron.exe --verify-package` (qua `Start-Process -Wait -PassThru -NoNewWindow`) trả `ExitCode == 0`.
 - [ ] Không tồn tại `D:\Zeron\zeron-update.json`; đã mở thử bằng `D:\Zeron\Launch-Zeron.cmd`.

@@ -38,7 +38,6 @@ const image = new URL("/assets/og.png", Astro.site);
     <link rel="apple-touch-icon" href="/assets/zeron-app-icon.png" />
     <Font cssVariable="--font-sans" preload />
     <Font cssVariable="--font-mono" />
-    {telemetry && <script is:inline defer src="/telemetry.js"></script>}
   </head>
   <body>
     <Nav downloads={downloads} />

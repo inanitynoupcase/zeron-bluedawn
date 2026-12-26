@@ -251,17 +251,17 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ needs.validate.outputs.version }}
-          name: Zeron BlueDawn v${{ needs.validate.outputs.version }}
+          name: Zeron+ v${{ needs.validate.outputs.version }}
           make_latest: "true"
           overwrite_files: true
           files: out/*
           body: |
-            ## Zeron BlueDawn v${{ needs.validate.outputs.version }}
+            ## Zeron+ v${{ needs.validate.outputs.version }}
 
-            Custom desktop build based on upstream Zeron `v0.3.39`. Unsigned Windows / ad-hoc macOS binaries, protected with Ed25519-signed manifests and mandatory SHA-256 verification.
+            Custom desktop build on upstream Zeron `v0.3.39`. Unsigned Windows and ad-hoc macOS binaries, verified with Ed25519-signed manifests and mandatory SHA-256 checksums.
 
-            ### Quick Install (recommended — avoids browser SmartScreen / Gatekeeper quarantine)
+            ### Quick install (avoids browser SmartScreen / Gatekeeper quarantine)
             - **Windows x64 (PowerShell):** `irm ${{ needs.validate.outputs.base_url }}/install.ps1 | iex`
             - **macOS Apple Silicon (Terminal):** `curl -fsSL ${{ needs.validate.outputs.base_url }}/install.sh | sh`
 
-            Full changelog, diff vs stock `v0.3.39`, and direct downloads: ${{ needs.validate.outputs.base_url }}
+            Full diff vs stock `v0.3.39`, install guides, and checksums: ${{ needs.validate.outputs.base_url }}

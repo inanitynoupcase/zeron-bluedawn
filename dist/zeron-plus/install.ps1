@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$UpdatePubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdcJw0wwQMef++A5anyiVE/+6vl0JbZD7F6lbjeyQbS zeron-bluedawn-update'
+$UpdatePubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdcJw0wwQMef++A5anyiVE/+6vl0JbZD7F6lbjeyQbS'
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{AD5DEC34-E254-467B-8F24-8127EBAF4DA6}_is1'
 $BaseUrl = $BaseUrl.TrimEnd('/')
 $FeedUrl = "$BaseUrl/win"
@@ -50,13 +50,13 @@ function Download-RawFile([string]$Url, [string]$OutPath) {
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         try {
             if ($curl) {
-                & $curl.Source -fsSL -H 'Cache-Control: no-cache' -A 'zeron-bluedawn-installer' $Url -o $OutPath
+                & $curl.Source -fsSL -H 'Cache-Control: no-cache' -A 'zeron-plus-installer' $Url -o $OutPath
                 if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
             } else {
                 $wc = [Net.WebClient]::new()
                 try {
                     $wc.Headers.Add('Cache-Control', 'no-cache')
-                    $wc.Headers.Add('User-Agent', 'zeron-bluedawn-installer')
+                    $wc.Headers.Add('User-Agent', 'zeron-plus-installer')
                     $wc.DownloadFile($Url, $OutPath)
                 } finally {
                     $wc.Dispose()
@@ -129,12 +129,12 @@ function Set-ShortcutsAndProtocol([string]$Dir, [string]$Version) {
 
 $arch = Get-HostArch
 $targetDir = Resolve-TargetInstallDir $InstallDir
-$workDir = Join-Path ([IO.Path]::GetTempPath()) "zeron-bluedawn-$(Get-Date -Format 'yyyyMMddHHmmss')-$PID"
+$workDir = Join-Path ([IO.Path]::GetTempPath()) "zeron-plus-$(Get-Date -Format 'yyyyMMddHHmmss')-$PID"
 $unpackDir = Join-Path $workDir 'unpack'
 New-Item -ItemType Directory -Force -Path $unpackDir | Out-Null
 
 try {
-    Write-Host "==> Checking latest Zeron BlueDawn release ($FeedUrl)" -ForegroundColor Cyan
+    Write-Host "==> Checking latest Zeron+ release ($FeedUrl)" -ForegroundColor Cyan
     $manifestPath = Join-Path $workDir 'manifest.json'
     $sigPath = Join-Path $workDir 'manifest.json.sig'
     Download-RawFile "$FeedUrl/manifest.json" $manifestPath
@@ -256,7 +256,7 @@ try {
         $global:LASTEXITCODE = 0
     }
 
-    # Always write custom feed URL so in-app auto-updates stay on BlueDawn feed.
+    # Always write custom feed URL so in-app auto-updates stay on Zeron+ feed.
     $cfgJson = ([ordered]@{ releases_url = $FeedUrl } | ConvertTo-Json)
     [IO.File]::WriteAllText((Join-Path $targetDir 'zeron-update.json'), $cfgJson, [Text.UTF8Encoding]::new($false))
 
@@ -292,7 +292,7 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Installed Zeron BlueDawn v$version -> $targetDir" -ForegroundColor Green
+    Write-Host "Installed Zeron+ v$version -> $targetDir" -ForegroundColor Green
     Write-Host "Auto-update feed: $FeedUrl" -ForegroundColor DarkGray
     Write-Host "User data preserved: $env:LOCALAPPDATA\Zeron" -ForegroundColor DarkGray
     if ($hotSwap) {

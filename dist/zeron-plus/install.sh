@@ -4,7 +4,7 @@ set -eu
 BASE_URL="${ZERON_BASE_URL:-https://zeron.bluedawn.cloud}"
 BASE_URL="${BASE_URL%/}"
 FEED_URL="$BASE_URL/mac"
-UPDATE_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdcJw0wwQMef++A5anyiVE/+6vl0JbZD7F6lbjeyQbS zeron-bluedawn-update"
+UPDATE_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdcJw0wwQMef++A5anyiVE/+6vl0JbZD7F6lbjeyQbS"
 FORCE=0
 
 for arg in "$@"; do
@@ -12,7 +12,7 @@ for arg in "$@"; do
     --force) FORCE=1 ;;
     -h|--help)
       echo "Usage: install.sh [--force]"
-      echo "Installs or updates Zeron BlueDawn (macOS 13+ Apple Silicon)."
+      echo "Installs or updates Zeron+ (macOS 13+ Apple Silicon)."
       exit 0
       ;;
   esac
@@ -28,19 +28,19 @@ die() {
 
 MAC_VER="$(sw_vers -productVersion)"
 MAC_MAJOR="$(echo "$MAC_VER" | cut -d. -f1)"
-[ "$MAC_MAJOR" -ge 13 ] || die "Zeron BlueDawn requires macOS 13 or later (found $MAC_VER)."
+[ "$MAC_MAJOR" -ge 13 ] || die "Zeron+ requires macOS 13 or later (found $MAC_VER)."
 
 if [ "$FORCE" -ne 1 ] && pgrep -f '/Zeron\.app/Contents/MacOS/' >/dev/null 2>&1; then
-  die "Zeron is currently running. Quit Zeron first so active sessions aren't interrupted (or re-run with --force)."
+  die "Zeron is currently running. Quit Zeron first so active sessions stay intact (or re-run with --force)."
 fi
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/zeron-bluedawn.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/zeron-plus.XXXXXX")"
 cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-echo "==> Checking latest Zeron BlueDawn release ($FEED_URL)"
+echo "==> Checking latest Zeron+ release ($FEED_URL)"
 curl -fsSL -H "Cache-Control: no-cache" "$FEED_URL/manifest.json" -o "$WORK/manifest.json"
 curl -fsSL -H "Cache-Control: no-cache" "$FEED_URL/manifest.json.sig" -o "$WORK/manifest.json.sig"
 
@@ -99,7 +99,7 @@ fi
 rm -rf "$OLD_APP"
 
 echo ""
-echo "Installed Zeron BlueDawn v$VERSION -> $DEST_APP"
+echo "Installed Zeron+ v$VERSION -> $DEST_APP"
 echo "Auto-update feed: $FEED_URL"
 echo "User data preserved: $HOME/Library/Application Support/Zeron"
-echo "Note: ad-hoc signed build — macOS may prompt once for Microphone or Keychain access after updates."
+echo "Note: ad-hoc signed build. macOS may prompt once for Microphone or Keychain access after updates."

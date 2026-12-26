@@ -1,5 +1,12 @@
 ---
-import { ANDROID_APK, APP_STORE, DESKTOP_BUILDS, INSTALL_COMMAND, RELEASE_NOTES_URL, type BuildId } from "../../data/releases.ts";
+import {
+  DESKTOP_BUILDS,
+  MAC_INSTALL_COMMAND,
+  PUBKEY_FINGERPRINT,
+  RELEASE_NOTES_URL,
+  WIN_INSTALL_COMMAND,
+  type BuildId,
+} from "../../data/releases.ts";
 import { buildUrl } from "../../lib/downloads.ts";
 import Button from "../ui/Button.astro";
 import CopyCommand from "../ui/CopyCommand.astro";
@@ -12,48 +19,76 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
   <div class="wrap" id="downloads">
     <div class="head">
       <div>
-        <h2 id="downloads-title" class="statement"><b>Download Zeron.</b> Free and open source for macOS, Windows, Linux, iOS and Android.</h2>
-        <p class="lead version" hidden>The latest release is <span data-release-version></span>.</p>
+        <h2 id="downloads-title" class="statement">
+          <b>Download Zeron+.</b> Free, open source builds for Windows x64 and macOS Apple Silicon.
+        </h2>
+        <p class="lead version" hidden>Latest release is <span data-release-version></span> (base <span data-base-version>v0.3.39</span>).</p>
       </div>
-      <Button id="closing-download" href="#downloads" size="lg" data-download="long"><span data-download-label>Download</span></Button>
+      <Button id="closing-download" href={RELEASE_NOTES_URL} size="lg" data-release-notes>All releases</Button>
     </div>
 
     <div class="table">
-      <h3>Desktop</h3>
+      <h3>Quick install</h3>
+      <div class="stack">
+        <div class="cmd-block">
+          <span class="cmd-label">Windows x64 (PowerShell, no admin needed)</span>
+          <CopyCommand command={WIN_INSTALL_COMMAND} />
+        </div>
+        <div class="cmd-block">
+          <span class="cmd-label">macOS 13+ Apple Silicon (Terminal)</span>
+          <CopyCommand command={MAC_INSTALL_COMMAND} />
+        </div>
+        <p class="hint">
+          Recommended: downloads over HTTPS without browser quarantine flags, verifies the Ed25519 manifest signature and SHA-256 checksum, and keeps existing sessions and settings intact.
+        </p>
+      </div>
+
+      <h3>Direct files</h3>
       <ul>
         {
           builds.map(([id, build]) => (
             <li>
               <PlatformMark platform={build.platform} />
-              <span class="name">{build.name}</span>
-              <span class="detail">{build.detail}</span>
-              <Button tone="secondary" size="sm" href={buildUrl(id)}>Download</Button>
+              <div class="file-meta">
+                <span class="name">{build.name}</span>
+                <span class="detail">{build.detail}</span>
+                <span class="size" data-asset-size={id}></span>
+              </div>
+              <Button tone="secondary" size="sm" href={buildUrl(id)} data-asset-key={id}>Download</Button>
             </li>
           ))
         }
       </ul>
-      <h3>Mobile</h3>
-      <ul>
-        <li>
-          <PlatformMark platform="ios" />
-          <span class="name">iOS</span>
-          <span class="detail">iPhone · iPad</span>
-          <Button tone="secondary" size="sm" id="ios-download" href={APP_STORE}>App Store</Button>
-        </li>
-        <li>
-          <PlatformMark platform="android" />
-          <span class="name">Android</span>
-          <span class="detail">arm64 · apk</span>
-          <Button tone="secondary" size="sm" id="android-download" href={ANDROID_APK}>Download</Button>
-        </li>
-      </ul>
-      <h3>Server</h3>
-      <div class="server">
-        <CopyCommand command={INSTALL_COMMAND} />
-        <p>Installs the headless engine on a Linux server and runs it as a background service.</p>
+
+      <h3>Scenarios</h3>
+      <div class="stack scenarios">
+        <div>
+          <strong>Fresh install.</strong>
+          <p>Windows installs per-user to <code>%LOCALAPPDATA%\Programs\Zeron</code> with Start Menu shortcut and <code>zeron://</code> handler. macOS installs to <code>/Applications/Zeron.app</code> (falling back to <code>~/Applications</code> if needed). Linux and Intel Mac users can build from source with <code>cargo build --release --locked</code>.</p>
+        </div>
+        <div>
+          <strong>Already on stock zeron.sh or an older custom build.</strong>
+          <p>Keeps the same Windows AppId so it updates in place without duplicate installs or database conflicts. On Windows, if Zeron is open, <code>install.ps1</code> hot-swaps files without killing active sessions and asks you to restart when idle. Existing Beta channel selections still resolve via <code>/beta/manifest.json</code>. All user data stays in <code>%LOCALAPPDATA%\Zeron</code> or <code>~/Library/Application Support/Zeron</code>.</p>
+        </div>
+        <div>
+          <strong>Return to stock Zeron.</strong>
+          <p>Download the official installer from <a class="inline-link" href="https://zeron.sh">zeron.sh</a> and install over the existing app. Your sessions, accounts, MCP servers, and settings remain untouched.</p>
+        </div>
+      </div>
+
+      <h3>Signing &amp; checksums</h3>
+      <div class="stack">
+        <p class="hint">
+          No commercial code-signing cert is used (Windows is unsigned, macOS is ad-hoc signed). For manual downloads: on Windows click <em>More info</em>, then <em>Run anyway</em> once; subsequent in-app updates do not trigger SmartScreen. On macOS, drag <code>Zeron.app</code> to Applications and run <code>xattr -dr com.apple.quarantine /Applications/Zeron.app</code>. macOS may prompt again for Microphone or Keychain access after ad-hoc updates.
+        </p>
+        <p class="fp">Ed25519 fingerprint: <code data-pubkey-fp>{PUBKEY_FINGERPRINT}</code></p>
+        <ul class="sums" data-checksums>
+          <li><p class="hint">Live SHA-256 checksums load from <code>/release-info.json</code> or see <a class="inline-link" href={RELEASE_NOTES_URL} data-release-notes>GitHub Releases</a>.</p></li>
+        </ul>
       </div>
     </div>
-    <p class="notes"><a href={RELEASE_NOTES_URL}>Release notes and checksums</a></p>
+
+    <p class="notes"><a href={RELEASE_NOTES_URL} data-release-notes>Release notes and checksums</a></p>
   </div>
 </section>
 
@@ -62,28 +97,45 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
   .lead { margin-top: 14px; max-width: 34em; }
   .table {
     display: grid;
-    grid-template-columns: minmax(120px, 0.34fr) minmax(0, 1fr);
+    grid-template-columns: minmax(140px, 0.34fr) minmax(0, 1fr);
     margin-top: clamp(32px, 4vw, 48px);
     border-top: 1px solid var(--line);
   }
-  .table > * { padding-block: 20px; border-bottom: 1px solid var(--line); }
-  .table h3 { padding-top: 30px; font-size: 15.5px; }
-  li { display: flex; align-items: center; gap: 12px; min-height: 44px; }
-  li + li { border-top: 1px solid var(--line); }
+  .table > * { padding-block: 22px; border-bottom: 1px solid var(--line); }
+  .table h3 { padding-top: 26px; font-size: 15.5px; font-weight: 500; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+  .cmd-block { display: flex; flex-direction: column; gap: 6px; }
+  .cmd-label { font-size: 13px; color: var(--text-3); }
+  .hint { font-size: 14px; line-height: 1.55; color: var(--text-3); max-width: 64ch; }
+  .hint code, .scenarios code, .fp code { font-size: 12.5px; color: var(--text-2); }
+  .fp { font-size: 13px; color: var(--text-3); overflow-wrap: anywhere; }
+  .scenarios strong { font-size: 14.5px; font-weight: 550; color: var(--text); }
+  .scenarios p { margin-top: 4px; font-size: 14px; line-height: 1.55; color: var(--text-2); max-width: 64ch; }
+  .inline-link { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+  .inline-link:hover { color: var(--text); }
+  ul:not(.sums) li { display: flex; align-items: center; gap: 12px; min-height: 44px; padding-block: 10px; }
+  ul:not(.sums) li + li { border-top: 1px solid var(--line); }
+  .file-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; flex: 1; min-width: 0; }
   .name { font-size: 15px; font-weight: 500; }
   .detail { font-size: 13.5px; color: var(--text-3); white-space: nowrap; }
-  li :global(.button) { margin-left: auto; }
-  li :global(.platform-mark) { color: var(--text-2); }
-  .server p { margin-top: 10px; font-size: 14px; color: var(--text-3); }
+  .size { font-family: var(--mono); font-size: 12.5px; color: var(--text-3); white-space: nowrap; }
+  ul:not(.sums) li :global(.button) { flex: none; margin-left: auto; }
+  ul:not(.sums) li :global(.platform-mark) { flex: none; color: var(--text-2); }
+  .sums { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 14px; }
+  .sums :global(.sum-head) { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; font-size: 13.5px; }
+  .sums :global(.sum-head a) { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+  .sums :global(.sum-head a:hover) { color: var(--text); }
+  .sums :global(.sum-hash) { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-3); word-break: break-all; }
   .notes { margin-top: 20px; font-size: 14px; }
   .notes a { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 4px; transition: color 0.12s; }
   .notes a:hover { color: var(--text); }
   @media (max-width: 720px) {
     .table { grid-template-columns: minmax(0, 1fr); }
     .table h3 { padding-bottom: 0; border-bottom: 0; }
-    .table ul, .table .server { padding-top: 10px; }
+    .table ul:not(.sums), .table .stack { padding-top: 10px; }
   }
-  @media (max-width: 420px) {
-    .detail { font-size: 12.5px; white-space: normal; }
+  @media (max-width: 480px) {
+    .file-meta { flex-direction: column; gap: 1px; }
+    .detail, .size { font-size: 12.5px; }
   }
 </style>

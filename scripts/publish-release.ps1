@@ -1,6 +1,6 @@
 ﻿param(
     [string]$SourceDir = 'D:\zeron-app',
-    [string]$Repo = 'inanitynoupcase/zeron-bluedawn',
+    [string]$Repo = 'inanitynoupcase/zeron-plus',
     [string]$Tag = '',
     [string]$TargetBranch = '',
     [string]$GhCli = '',

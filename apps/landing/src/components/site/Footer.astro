@@ -4,17 +4,17 @@ import { SITE } from "../../data/site.ts";
 import Mark from "../ui/Mark.astro";
 
 const columns = [
-  { name: "Product", links: [["Release notes", RELEASE_NOTES_URL], ["Architecture", "https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md"]] },
-  { name: "Community", links: [["GitHub", SITE.github], ["Discord", SITE.discord], ["Sponsor", SITE.sponsor]] },
-  { name: "Legal", links: [["Privacy", "/privacy"], ["Terms", "/terms"], ["MIT License", SITE.license]] },
+  { name: "Build", links: [["Releases", RELEASE_NOTES_URL], ["install.ps1", "/install.ps1"], ["install.sh", "/install.sh"]] },
+  { name: "Source", links: [["GitHub", SITE.github], ["MIT License", SITE.license]] },
+  { name: "Upstream", links: [["zeron.sh", SITE.upstream], ["zeronsh/zeron", SITE.upstreamRepo]] },
 ];
 ---
 
 <footer class="footer">
   <div class="wrap inner">
     <div class="about">
-      <a class="brand" href="/" aria-label="Zeron home"><Mark /><span>Zeron</span></a>
-      <p>The open source workspace for your coding agents.</p>
+      <a class="brand" href="/" aria-label="Zeron+ home"><Mark /><span>{SITE.name}</span></a>
+      <p>Custom desktop build of Zeron for Windows x64 and macOS Apple Silicon.</p>
     </div>
     {
       columns.map((column) => (
@@ -26,7 +26,8 @@ const columns = [
     }
   </div>
   <div class="wrap base">
-    <span>© 2026 {SITE.company}</span>
+    <span>MIT License. Built on upstream zeronsh/zeron.</span>
+    <span>No commercial code-signing cert. Ed25519 manifest + SHA-256 verification.</span>
   </div>
 </footer>
 

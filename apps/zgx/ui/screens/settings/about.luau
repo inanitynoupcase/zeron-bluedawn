@@ -10,7 +10,7 @@ local M = {}
 M.ID = "about"
 M.TITLE = "About & updates"
 
-M.RELEASES = "https://github.com/inanitynoupcase/zeron-bluedawn/releases"
+M.RELEASES = "https://github.com/inanitynoupcase/zeron-plus/releases"
 M.WEBSITE = "https://zeron.bluedawn.cloud"
 
 search.index(M.ID, ui.t("settings.about.title"), ui.t("settings.about.terms"), {

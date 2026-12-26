@@ -1,6 +1,9 @@
-export const RELEASES_URL = "https://zeron.sh/releases/";
-export const RELEASE_NOTES_URL = "https://github.com/zeronsh/zeron/releases/latest";
+export const RELEASES_URL = "https://zeron.bluedawn.cloud/";
+export const RELEASE_NOTES_URL = "https://github.com/inanitynoupcase/zeron-plus/releases/latest";
+export const WIN_INSTALL_COMMAND = "irm https://zeron.bluedawn.cloud/install.ps1 | iex";
+export const MAC_INSTALL_COMMAND = "curl -fsSL https://zeron.bluedawn.cloud/install.sh | sh";
 export const INSTALL_COMMAND = "curl -fsSL https://zeron.sh/install.sh | sh";
+export const PUBKEY_FINGERPRINT = "SHA256:+de301Avby9CoYS4RFZsKRIgEvBgHXS+jEix7aHB/3k";
 
 export type Platform = "macos" | "windows" | "linux" | "ios" | "android";
 
@@ -8,20 +11,44 @@ export interface DesktopBuild {
   platform: Platform;
   name: string;
   detail: string;
-  file: string;
+  match: string;
   label: string;
   hint: string;
 }
 
 export const DESKTOP_BUILDS = {
-  macos: { platform: "macos", name: "macOS", detail: "Apple silicon · dmg", file: "macos-arm64.dmg", label: "Download for macOS", hint: "Apple silicon" },
-  windows: { platform: "windows", name: "Windows", detail: "x64 · installer", file: "windows-x86_64-setup.exe", label: "Download for Windows", hint: "Windows x64 · Installer" },
-  "windows-portable": { platform: "windows", name: "Windows", detail: "x64 · portable zip", file: "windows-x86_64.zip", label: "Download for Windows", hint: "Windows x64 · Portable ZIP" },
-  linux: { platform: "linux", name: "Linux", detail: "x64 · tar.gz", file: "linux-x86_64.tar.gz", label: "Download for Linux", hint: "Linux x64" },
-  "linux-arm": { platform: "linux", name: "Linux", detail: "arm64 · tar.gz", file: "linux-aarch64.tar.gz", label: "Download for Linux", hint: "Linux ARM64" },
+  macos: {
+    platform: "macos",
+    name: "macOS",
+    detail: "Apple silicon · dmg",
+    match: "-macos-arm64.dmg",
+    label: "Download for macOS",
+    hint: "Apple silicon · DMG",
+  },
+  "macos-tar": {
+    platform: "macos",
+    name: "macOS",
+    detail: "Apple silicon · app.tar.gz",
+    match: "-macos-arm64-app.tar.gz",
+    label: "Download for macOS",
+    hint: "Apple silicon · App tarball",
+  },
+  windows: {
+    platform: "windows",
+    name: "Windows",
+    detail: "x64 · installer",
+    match: "-windows-x86_64-setup.exe",
+    label: "Download for Windows",
+    hint: "Windows x64 · Installer",
+  },
+  "windows-portable": {
+    platform: "windows",
+    name: "Windows",
+    detail: "x64 · portable zip",
+    match: "-windows-x86_64.zip",
+    label: "Download for Windows",
+    hint: "Windows x64 · Portable ZIP",
+  },
 } as const satisfies Record<string, DesktopBuild>;
 
 export type BuildId = keyof typeof DESKTOP_BUILDS;
-
-export const ANDROID_APK = `${RELEASES_URL}zeron-android-arm64.apk`;
-export const APP_STORE = "https://apps.apple.com/us/app/zeron-coding-agents/id6803187897";

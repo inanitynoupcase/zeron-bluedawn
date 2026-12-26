@@ -1,5 +1,5 @@
 param(
-    [string]$Repo = 'inanitynoupcase/zeron-bluedawn',
+    [string]$Repo = 'inanitynoupcase/zeron-plus',
     [string]$Tag = '',
     [string]$VpsHost = $env:ZERON_VPS_HOST,
     [string]$PubKeyPath = (Join-Path $env:USERPROFILE '.config\zeron-custom\update-signing.key.pub'),
@@ -15,12 +15,18 @@ $env:GIT_TERMINAL_PROMPT = '0'
 
 $PublicBaseUrl = $PublicBaseUrl.TrimEnd('/')
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$siteDir = Join-Path $repoRoot 'dist\bluedawn'
+$distPlusDir = Join-Path $repoRoot 'dist\zeron-plus'
+$astroDist = Join-Path $repoRoot 'apps\landing\dist'
 
+if (-not (Test-Path -LiteralPath (Join-Path $astroDist 'index.html') -PathType Leaf)) {
+    throw "Missing built landing page at $astroDist\index.html. Run 'npm run build' in apps/landing first."
+}
 if (-not (Test-Path -LiteralPath $PubKeyPath -PathType Leaf)) {
     throw "Missing public key file: $PubKeyPath"
 }
-$pubKey = (Get-Content -LiteralPath $PubKeyPath -Raw).Trim()
+$pubKeyRaw = (Get-Content -LiteralPath $PubKeyPath -Raw).Trim()
+$pubKeyParts = $pubKeyRaw -split '\s+'
+$pubKey = "$($pubKeyParts[0]) $($pubKeyParts[1])"
 $sshKeygen = 'C:\Windows\System32\OpenSSH\ssh-keygen.exe'
 $fpOut = (& $sshKeygen -lf $PubKeyPath 2>&1 | Out-String).Trim()
 $fp = if ($fpOut -match '(SHA256:[A-Za-z0-9+/=]+)') { $Matches[1] } else { '' }
@@ -33,7 +39,7 @@ $apiUrl = if ($Tag) {
 
 $headers = @{
     Accept       = 'application/vnd.github+json'
-    'User-Agent' = 'zeron-bluedawn-vps-sync'
+    'User-Agent' = 'zeron-plus-vps-sync'
 }
 $release = Invoke-RestMethod -UseBasicParsing -Uri $apiUrl -Headers $headers
 $relTag = [string]$release.tag_name
@@ -63,12 +69,12 @@ function Download-AssetByName([string]$AssetName, [string]$OutPath) {
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         try {
             if ($curl) {
-                & $curl.Source -fsSL -A 'zeron-bluedawn-vps-sync' $url -o $OutPath
+                & $curl.Source -fsSL -A 'zeron-plus-vps-sync' $url -o $OutPath
                 if ($LASTEXITCODE -ne 0) { throw "curl.exe exit $LASTEXITCODE" }
             } else {
                 $wc = [Net.WebClient]::new()
                 try {
-                    $wc.Headers.Add('User-Agent', 'zeron-bluedawn-vps-sync')
+                    $wc.Headers.Add('User-Agent', 'zeron-plus-vps-sync')
                     $wc.DownloadFile($url, $OutPath)
                 } finally {
                     $wc.Dispose()
@@ -154,8 +160,13 @@ try {
     & ssh -o BatchMode=yes -o ConnectTimeout=10 $VpsHost "powershell -NoProfile -EncodedCommand $mkdirEnc"
     if ($LASTEXITCODE -ne 0) { throw "Remote mkdir failed on $VpsHost" }
 
-    & scp -o BatchMode=yes (Join-Path $siteDir 'index.html') (Join-Path $siteDir 'install.ps1') (Join-Path $siteDir 'install.sh') "${VpsHost}:C:/zeron-releases/site/"
-    if ($LASTEXITCODE -ne 0) { throw "scp site files failed" }
+    # Upload full built Astro site cleanly (index.html, 404.html, _astro/, assets/, favicon.svg).
+    $astroItems = @(Get-ChildItem -LiteralPath $astroDist | ForEach-Object { $_.FullName })
+    & scp -r -o BatchMode=yes @astroItems "${VpsHost}:C:/zeron-releases/site/"
+    if ($LASTEXITCODE -ne 0) { throw "scp Astro dist failed" }
+
+    & scp -o BatchMode=yes (Join-Path $distPlusDir 'install.ps1') (Join-Path $distPlusDir 'install.sh') "${VpsHost}:C:/zeron-releases/site/"
+    if ($LASTEXITCODE -ne 0) { throw "scp installer scripts failed" }
 
     & scp -o BatchMode=yes (Join-Path $tmp 'routes.json') (Join-Path $tmp 'release-info.json') "${VpsHost}:C:/zeron-releases/data/"
     if ($LASTEXITCODE -ne 0) { throw "scp routes/release-info failed" }

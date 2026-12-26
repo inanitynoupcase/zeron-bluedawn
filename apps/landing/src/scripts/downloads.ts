@@ -1,34 +1,97 @@
-import { DESKTOP_BUILDS, RELEASES_URL } from "../data/releases.ts";
-import { detectTarget, targetUrl } from "../lib/downloads.ts";
+import { DESKTOP_BUILDS } from "../data/releases.ts";
+import { detectTarget, matchAssetId } from "../lib/downloads.ts";
 
 const target = detectTarget(navigator);
-const url = targetUrl(target);
-if (url) {
-  const words =
-    target.kind === "desktop"
-      ? { os: target.build, label: DESKTOP_BUILDS[target.build].label, hint: DESKTOP_BUILDS[target.build].hint }
-      : { os: "android", label: "Download for Android", hint: "arm64 APK" };
+if (target.kind === "desktop") {
+  const build = DESKTOP_BUILDS[target.build];
   for (const link of document.querySelectorAll<HTMLAnchorElement>("[data-download]")) {
-    link.href = url;
-    link.dataset.os = words.os;
-    link.title = words.hint;
-    link.setAttribute("aria-label", `${words.label} (${words.hint})`);
+    link.dataset.os = target.build;
+    link.title = build.hint;
+    link.setAttribute("aria-label", `${build.label} (${build.hint})`);
     const text = link.querySelector("[data-download-label]");
-    if (text && link.dataset.download === "long") text.textContent = words.label;
+    if (text && link.dataset.download === "long") text.textContent = build.label;
   }
 }
 
-// The release lookup is informational. Downloads resolve independently at click time.
-const badge = document.querySelector<HTMLElement>("[data-release-version]");
-if (badge) {
-  fetch(`${RELEASES_URL}latest.txt`, { credentials: "omit", cache: "no-store" })
-    .then(async (response) => {
-      if (!response.ok) return;
-      const version = (await response.text()).trim();
-      if (!/^\d+\.\d+\.\d+$/.test(version)) return;
-      badge.textContent = version;
-      const line = badge.closest<HTMLElement>(".version");
-      if (line) line.hidden = false;
-    })
-    .catch(() => {});
+interface ReleaseArtifact {
+  name: string;
+  platform?: string;
+  bytes?: number;
+  sha256?: string;
+  url?: string;
 }
+
+interface ReleaseInfo {
+  version?: string;
+  baseVersion?: string;
+  releaseUrl?: string;
+  pubkeyFingerprint?: string;
+  artifacts?: ReleaseArtifact[];
+}
+
+const fmtBytes = (n?: number) => (!n || n <= 0 ? "" : `${(n / (1024 * 1024)).toFixed(1)} MB`);
+
+fetch("/release-info.json", { credentials: "omit", cache: "no-store" })
+  .then(async (response) => {
+    if (!response.ok) return;
+    const info = (await response.json()) as ReleaseInfo;
+    if (info.version) {
+      for (const el of document.querySelectorAll<HTMLElement>("[data-release-version]")) {
+        el.textContent = `v${info.version}`;
+        const wrap = el.closest<HTMLElement>(".version");
+        if (wrap) wrap.hidden = false;
+      }
+    }
+    if (info.baseVersion) {
+      for (const el of document.querySelectorAll<HTMLElement>("[data-base-version]")) {
+        el.textContent = `v${info.baseVersion}`;
+      }
+    }
+    if (info.pubkeyFingerprint) {
+      for (const el of document.querySelectorAll<HTMLElement>("[data-pubkey-fp]")) {
+        el.textContent = info.pubkeyFingerprint;
+      }
+    }
+    if (info.releaseUrl) {
+      for (const el of document.querySelectorAll<HTMLAnchorElement>("[data-release-notes]")) {
+        el.href = info.releaseUrl;
+      }
+    }
+    if (!Array.isArray(info.artifacts)) return;
+
+    const checksumList = document.querySelector<HTMLElement>("[data-checksums]");
+    if (checksumList) checksumList.textContent = "";
+
+    for (const artifact of info.artifacts) {
+      const id = matchAssetId(artifact.name);
+      if (id && artifact.url) {
+        for (const link of document.querySelectorAll<HTMLAnchorElement>(`[data-asset-key="${id}"]`)) {
+          link.href = artifact.url;
+        }
+        const sizeLabel = fmtBytes(artifact.bytes);
+        if (sizeLabel) {
+          for (const span of document.querySelectorAll<HTMLElement>(`[data-asset-size="${id}"]`)) {
+            span.textContent = sizeLabel;
+          }
+        }
+      }
+      if (checksumList && artifact.sha256) {
+        const li = document.createElement("li");
+        const nameRow = document.createElement("div");
+        nameRow.className = "sum-head";
+        const a = document.createElement("a");
+        a.href = artifact.url || "#";
+        a.textContent = artifact.name;
+        const meta = document.createElement("span");
+        meta.className = "detail";
+        meta.textContent = [artifact.platform, fmtBytes(artifact.bytes)].filter(Boolean).join(" · ");
+        nameRow.append(a, meta);
+        const code = document.createElement("code");
+        code.className = "sum-hash";
+        code.textContent = artifact.sha256;
+        li.append(nameRow, code);
+        checksumList.append(li);
+      }
+    }
+  })
+  .catch(() => {});

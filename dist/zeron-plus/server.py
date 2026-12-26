@@ -1,4 +1,5 @@
 import json
+import mimetypes
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,7 +9,7 @@ BASE_DIR = Path(r"C:\zeron-releases")
 SITE_DIR = BASE_DIR / "site"
 DATA_DIR = BASE_DIR / "data"
 ROUTES_PATH = DATA_DIR / "routes.json"
-ALLOWED_REDIRECT_PREFIX = "https://github.com/inanitynoupcase/zeron-bluedawn/releases/download/"
+ALLOWED_REDIRECT_PREFIX = "https://github.com/inanitynoupcase/zeron-plus/releases/download/"
 
 SLUG_PATH = BASE_DIR / "feed-slug.txt"
 SLUG = SLUG_PATH.read_text(encoding="utf-8").strip() if SLUG_PATH.is_file() else ""
@@ -17,7 +18,33 @@ MANIFEST_RE = re.compile(r"^manifest(?:-[0-9A-Za-z._-]+)?\.json(?:\.sig)?$")
 ASSET_RE = re.compile(r"^zeron-[0-9A-Za-z._-]+\.(?:zip|exe|dmg|tar\.gz)$")
 CHUNK = 1024 * 1024
 
+STATIC_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+}
+
 _routes_cache = {"mtime": -1.0, "data": {}}
+
+
+def content_type_for(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in STATIC_TYPES:
+        return STATIC_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
 
 
 def load_routes() -> dict:
@@ -80,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
         self._common_headers("no-cache")
         self.end_headers()
 
-    def _send_file(self, path: Path, content_type: str, cache_ctl: str, head_only: bool):
+    def _send_file(self, path: Path, content_type: str, cache_ctl: str, head_only: bool, code: int = 200):
         try:
             resolved = path.resolve()
             if not str(resolved).lower().startswith(str(BASE_DIR.resolve()).lower() + "\\"):
@@ -90,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_404(head_only)
         except OSError:
             return self._send_404(head_only)
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(st.st_size))
         self._common_headers(cache_ctl)
@@ -106,6 +133,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_404(self, head_only: bool):
         self._send_bytes(404, "text/plain; charset=utf-8", b"not found\n", "no-store", head_only)
+
+    def _send_html_404(self, head_only: bool):
+        page = SITE_DIR / "404.html"
+        if page.is_file():
+            return self._send_file(page, "text/html; charset=utf-8", "no-store", head_only, code=404)
+        return self._send_404(head_only)
 
     def _serve_channel_rel(self, channel_dir: str, rel: str, head_only: bool):
         if not rel or "/" in rel:
@@ -138,13 +171,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_file(SITE_DIR / "install.sh", "text/x-shellscript; charset=utf-8", "no-cache", head_only)
         if raw_path == "/release-info.json":
             return self._send_file(DATA_DIR / "release-info.json", "application/json; charset=utf-8", "no-cache, no-store", head_only)
+        if raw_path == "/favicon.svg":
+            return self._send_file(SITE_DIR / "favicon.svg", "image/svg+xml", "public, max-age=86400", head_only)
+
+        if raw_path.startswith("/_astro/"):
+            rel = raw_path[len("/_astro/"):]
+            if not rel or rel.startswith("/"):
+                return self._send_404(head_only)
+            target = SITE_DIR / "_astro" / rel
+            return self._send_file(target, content_type_for(target), "public, max-age=31536000, immutable", head_only)
+
+        if raw_path.startswith("/assets/"):
+            rel = raw_path[len("/assets/"):]
+            if not rel or rel.startswith("/"):
+                return self._send_404(head_only)
+            target = SITE_DIR / "assets" / rel
+            return self._send_file(target, content_type_for(target), "public, max-age=86400", head_only)
 
         for chan in ("win", "mac"):
             for pfx in (f"/{chan}/beta/", f"/{chan}/"):
                 if raw_path.startswith(pfx):
                     return self._serve_channel_rel(chan, raw_path[len(pfx):], head_only)
 
-        # Keep legacy private-slug path alive temporarily so older v0.3.39.1 clients upgrade smoothly.
+        # Keep legacy private-slug path alive so older v0.3.39.1 clients upgrade smoothly.
         if SLUG:
             for pfx in (f"/{SLUG}/releases/beta/", f"/{SLUG}/releases/"):
                 if raw_path.startswith(pfx):
@@ -159,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send_file(DATA_DIR / rel, "application/zip", "public, max-age=3600", head_only)
                     return self._send_404(head_only)
 
-        return self._send_404(head_only)
+        return self._send_html_404(head_only)
 
     def do_GET(self):
         self._route(False)

@@ -11006,18 +11006,18 @@ mod mcp_injection_tests {
                     "name": "Model",
                     "category": "model",
                     "type": "select",
-                    "currentValue": "[\"bluedawn\",\"devin/deepseek-v4-flash\"]",
+                    "currentValue": "[\"provider-a\",\"devin/deepseek-v4-flash\"]",
                     "options": [
                         {
-                            "group": "bluedawn",
-                            "name": "BlueDawn",
+                            "group": "provider-a",
+                            "name": "Provider A",
                             "options": [
                                 {
-                                    "value": "[\"bluedawn\",\"devin/deepseek-v4-flash\"]",
+                                    "value": "[\"provider-a\",\"devin/deepseek-v4-flash\"]",
                                     "name": "DeepSeek V4 Flash"
                                 },
                                 {
-                                    "value": "[\"bluedawn\",\"gpt-6.2-sol\"]",
+                                    "value": "[\"provider-a\",\"gpt-6.2-sol\"]",
                                     "name": "GPT 6.2 Sol"
                                 }
                             ]
@@ -11041,25 +11041,25 @@ mod mcp_injection_tests {
         });
         let models = models_from_session(&session, &[]);
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "[\"bluedawn\",\"devin/deepseek-v4-flash\"]");
+        assert_eq!(models[0].id, "[\"provider-a\",\"devin/deepseek-v4-flash\"]");
         assert_eq!(models[0].label, "DeepSeek V4 Flash");
         assert_eq!(
             models[0].provider,
             Some(zeron_proto::ModelProvider {
-                id: "bluedawn".into(),
-                name: "BlueDawn".into(),
+                id: "provider-a".into(),
+                name: "Provider A".into(),
             })
         );
         assert_eq!(
             models[0].reasoning_levels,
             vec![ReasoningLevel::Low, ReasoningLevel::High, ReasoningLevel::Max]
         );
-        assert_eq!(models[1].id, "[\"bluedawn\",\"gpt-6.2-sol\"]");
+        assert_eq!(models[1].id, "[\"provider-a\",\"gpt-6.2-sol\"]");
         assert_eq!(
             models[1].provider,
             Some(zeron_proto::ModelProvider {
-                id: "bluedawn".into(),
-                name: "BlueDawn".into(),
+                id: "provider-a".into(),
+                name: "Provider A".into(),
             })
         );
     }
@@ -11076,11 +11076,11 @@ mod mcp_injection_tests {
                     "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
                     "options": [
                         {
-                            "group": "bluedawn",
-                            "name": "BlueDawn",
+                            "group": "provider-a",
+                            "name": "Provider A",
                             "options": [
                                 {
-                                    "value": "[\"bluedawn\",\"devin/deepseek-v4-flash\"]",
+                                    "value": "[\"provider-a\",\"devin/deepseek-v4-flash\"]",
                                     "name": "DeepSeek V4 Flash"
                                 }
                             ]
@@ -11101,7 +11101,7 @@ mod mcp_injection_tests {
             ]
         });
         let opts = serde_json::Map::new();
-        let requested = "[\"bluedawn\",\"devin/deepseek-v4-flash\"]";
+        let requested = "[\"provider-a\",\"devin/deepseek-v4-flash\"]";
         assert!(validate_config_model_selection(&session, Some(requested), &opts).is_ok());
         let agent = zeron_proto::RegistryAgent::new("own.dsh").expect("valid registry id");
         let sets = config_option_sets(

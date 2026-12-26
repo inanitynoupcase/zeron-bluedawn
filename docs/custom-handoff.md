@@ -1,9 +1,9 @@
-# Zeron Custom Build — Handoff & Khác biệt so với bản gốc
+# Zeron+: Handoff & Khác biệt so với bản gốc
 
 ## 1. Thông tin bản build hiện tại
 
 - **Upstream base:** `zeronsh/zeron` `v0.3.39` (`1b961e63`)
-- **Public repo:** `inanitynoupcase/zeron-bluedawn` (`main`)
+- **Public repo:** `inanitynoupcase/zeron-plus` (`main`)
 - **Distribution & auto-update feed:** `https://zeron.bluedawn.cloud` (`/win`, `/mac`, `/install.ps1`, `/install.sh`)
 - **Signing:** Ed25519 manifest signature (`ssh-keygen -Y verify`) + mandatory SHA-256 on all platforms (unsigned Windows / ad-hoc macOS binaries)
 
@@ -52,7 +52,7 @@ Commits: `f82df309`, `3e284b1b`, `e9d1567a`
 
 ### 7) Antigravity Clean CLI Multi-Account, Quota Reset Timer & Import Session
 Commits: `9d17b0de`, `33f71ba3`, `11b9665e`, `2d8bb8d8`, `8fcafced`, `d3ff6978`, `e9d1567a`
-- Loại bỏ toàn bộ lời gọi trực tiếp endpoint nội bộ Google — chỉ dùng `antigravity` CLI thuần với token tách trong temp `HOME/.gemini/antigravity-cli`.
+- Loại bỏ toàn bộ lời gọi trực tiếp endpoint nội bộ Google, chỉ dùng `antigravity` CLI thuần với token tách trong temp `HOME/.gemini/antigravity-cli`.
 - Chuyển tài khoản toàn cục, giữ nhãn gói plan, giới hạn concurrency lấy quota, tắt console nền & auto-updater, ngừng retry tài khoản không hợp lệ.
 - Hiển thị thời gian reset quota (kèm ngày nếu >24h) ngay trong account picker của composer.
 - Kèm example `import_agy` để migrate session từ Antigravity Desktop sang Zeron.
@@ -67,7 +67,7 @@ Commits: `167defbb`, `26bcaac6`, `842e6d7a`, `2d8bb8d8`, `e9d1567a`
 Commits: `9d17b0de`, `8ef4d7d2`, cộng thêm `scripts/publish-release.ps1` và `scripts/install-standalone.ps1`
 - `scripts/update-custom.ps1`: tự fetch/rebase `origin/main`, chạy test + compliance audit, build release `--locked`, xác thực `package-manifest.json` + `--builtin-plugins-digest`, hỗ trợ `-HotSwap`.
 - `.github/workflows/custom-release.yml`: build tự động Windows x64 (`setup.exe` + `.zip`) và macOS Apple Silicon (`.dmg` + `-app.tar.gz`), ký Ed25519 manifest và phát hành lên GitHub Releases.
-- `dist/bluedawn/` (`index.html`, `install.ps1`, `install.sh`) + `scripts/sync-vps-feed.ps1`: landing page và auto-update feed qua `https://zeron.bluedawn.cloud` (HTTP `302` redirect sang GitHub Releases CDN).
+- `dist/zeron-plus/` (`install.ps1`, `install.sh`, `server.py`) + `apps/landing/` (Astro) + `scripts/sync-vps-feed.ps1`: landing page và auto-update feed qua `https://zeron.bluedawn.cloud` (HTTP `302` redirect sang GitHub Releases CDN).
 
 ---
 
@@ -75,7 +75,7 @@ Commits: `9d17b0de`, `8ef4d7d2`, cộng thêm `scripts/publish-release.ps1` và 
 
 Bản build custom không phụ thuộc Tailscale; đồng bộ session và cross-device file preview đi qua cloud relay của Zeron.
 
-### Cách 1 (khuyên dùng — 0 SmartScreen / 0 Gatekeeper): 1 lệnh từ `zeron.bluedawn.cloud`
+### Cách 1 (khuyên dùng, tránh SmartScreen / Gatekeeper): 1 lệnh từ `zeron.bluedawn.cloud`
 
 - **Windows x64 (PowerShell):**
   ```powershell
@@ -88,20 +88,20 @@ Bản build custom không phụ thuộc Tailscale; đồng bộ session và cros
 
 Cả 2 script tự kiểm tra chữ ký Ed25519 + SHA-256 trước khi giải nén, giữ nguyên 100% dữ liệu Zeron cũ (`%LOCALAPPDATA%\Zeron` / `~/Library/Application Support/Zeron`) và hỗ trợ nâng cấp in-place từ bản gốc `zeron.sh` lẫn bản custom cũ.
 
-### Cách 2: tải trực tiếp từ GitHub Releases (`inanitynoupcase/zeron-bluedawn`)
+### Cách 2: tải trực tiếp từ GitHub Releases (`inanitynoupcase/zeron-plus`)
 
 - Windows: `zeron-<ver>-windows-x86_64-setup.exe` (chưa ký cert → *More info → Run anyway* lần đầu) hoặc `.zip` portable.
 - macOS: `zeron-<ver>-macos-arm64.dmg` (kéo vào `Applications` rồi chạy `xattr -dr com.apple.quarantine /Applications/Zeron.app`).
 
 ### Dữ liệu theo máy (giữ nguyên khi cập nhật)
 
-Nằm tại `%LOCALAPPDATA%\Zeron\` — không nằm trong gói Release và không bị script ghi đè:
+Nằm tại `%LOCALAPPDATA%\Zeron\`, không nằm trong gói Release và không bị script ghi đè:
 - `voice-gemini-key`: copy tay nếu muốn dùng mic Gemini AI Studio trên máy đó (tuyệt đối không đưa vào Git hoặc GitHub Release).
 - `peer-search-roots.json`: danh sách JSON các thư mục cho phép những máy Zeron khác tìm và preview read-only qua cloud relay.
 
 ### macOS / Linux
 
-Gói Release đóng sẵn hỗ trợ **Windows x64** và **macOS Apple Silicon (`arm64`, macOS 13+)**. Linux/Intel Mac cần clone `inanitynoupcase/zeron-bluedawn` và build từ source (`cargo build --release --locked`).
+Gói Release đóng sẵn hỗ trợ **Windows x64** và **macOS Apple Silicon (`arm64`, macOS 13+)**. Linux/Intel Mac cần clone `inanitynoupcase/zeron-plus` và build từ source (`cargo build --release --locked`).
 
 ---
 
@@ -111,7 +111,7 @@ Gói Release đóng sẵn hỗ trợ **Windows x64** và **macOS Apple Silicon (
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\update-custom.ps1 -HotSwap
    ```
-2. **Đẩy nhánh sạch lên `inanitynoupcase/zeron-bluedawn`:**
+2. **Đẩy nhánh sạch lên `inanitynoupcase/zeron-plus`:**
    ```powershell
    $env:GCM_INTERACTIVE = 'never'
    $env:GIT_TERMINAL_PROMPT = '0'

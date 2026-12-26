@@ -232,7 +232,7 @@ test("a settings link (About's rows): Open, as its click, and Copy link", functi
 	pick(app, "Open")
 	local asked = false
 	for _, c in (app:state("settings_stub_calls") :: any) or {} do
-		asked = asked or c == "open_url:https://github.com/inanitynoupcase/zeron-bluedawn/releases/tag/v0.2.131"
+		asked = asked or c == "open_url:https://github.com/inanitynoupcase/zeron-plus/releases/tag/v0.2.131"
 	end
 	expect(asked).to_be(true)
 	expect(app:error()).to_be(nil)
